@@ -30,6 +30,8 @@ fun HudOverlay(
     focusFlow: StateFlow<FocusState?>,
     gestureFlow: StateFlow<GestureOverlayState>,
     isFrontCamera: Boolean = false,
+    /** The palm timer's thin outline around the tracked face (Portrait draws its own brackets). */
+    showGestureFace: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     // Read inside the levelers' draw phase, so ~50 Hz sensor updates don't recompose the HUD.
@@ -57,8 +59,10 @@ fun HudOverlay(
             FocusRing(state = state)
         }
 
-        gestureState.faceBox?.let { box ->
-            FaceDetectionIndicator(box = box, isFrontCamera = isFrontCamera)
+        if (showGestureFace) {
+            gestureState.faceBox?.let { box ->
+                FaceDetectionIndicator(box = box, isFrontCamera = isFrontCamera)
+            }
         }
 
         gestureState.handBox?.let { box ->
@@ -142,17 +146,20 @@ private fun LevelerFade(visible: Boolean, content: @Composable () -> Unit) {
     }
 }
 
-/** Within this many degrees the levelers snap and turn the accent color. */
+/** Within this many degrees the levelers snap and turn [LevelColor]. */
 private const val LEVEL_TOLERANCE_DEG = 1f
+
+/** Amber "you are level" color of both levelers. */
+private val LevelColor = Color(0xFFFFC107)
 
 /**
  * Landscape horizon: fixed side marks for the frame and a center line that stays parallel to
- * the real horizon. When level, the line snaps straight and everything turns the accent color.
+ * the real horizon. When level, the line snaps straight and everything turns amber.
  * [roll] is the device roll (+-90 in landscape); it is read during drawing only.
  */
 @Composable
 fun HorizonLeveler(roll: () -> Float) {
-    val accent = CameraAccent
+    val accent = LevelColor
     Canvas(modifier = Modifier.fillMaxSize()) {
         val tilt = roll()
         val center = Offset(size.width / 2, size.height / 2)
@@ -211,12 +218,12 @@ private fun LevelersPreview() {
 /**
  * Top-down bubble level: a fixed target circle in the center and a dot that drifts toward the
  * raised edge. Level the phone to bring the dot into the circle; within
- * [LEVEL_TOLERANCE_DEG] it snaps to the center and both turn the accent color.
+ * [LEVEL_TOLERANCE_DEG] it snaps to the center and both turn amber.
  * [tilt] is degrees away from straight down (x: right edge raised, y: top edge raised).
  */
 @Composable
 fun TopDownLeveler(tilt: () -> Offset) {
-    val accent = CameraAccent
+    val accent = LevelColor
     Canvas(modifier = Modifier.fillMaxSize()) {
         val t = tilt()
         val center = Offset(size.width / 2, size.height / 2)
@@ -246,52 +253,86 @@ fun TopDownLeveler(tilt: () -> Offset) {
     }
 }
 
+/** A new focus spot closes in from this much larger, like a lens settling. */
+private const val FOCUS_ENTRY_SCALE = 1.35f
+
+/**
+ * Where a tap or long-press holds focus. Full size while [FocusState.isExpanded]: white and
+ * pulsing during the scan, accent once sharp, plain white when nothing sharp was found (the
+ * spot is then only metered). Afterwards a small marker stays for as long as the hold lasts,
+ * so it is visible that focus is not following the scene; a long-press lock keeps a larger
+ * double ring (its "AE/AF lock" chip is drawn by CameraPreview).
+ */
 @Composable
 fun FocusRing(state: FocusState) {
-    val point = state.point
-    val infiniteTransition = rememberInfiniteTransition(label = "focusPulse")
-    
-    val pulseOpacity by infiniteTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = 0.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(600, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "focusPulseOpacity"
-    )
+    // Only the scan pulses: a hold's marker can stay for minutes and must not keep animating.
+    val pulse = if (state.status == FocusStatus.SCANNING) {
+        rememberInfiniteTransition(label = "focusPulse").animateFloat(
+            initialValue = 1.0f,
+            targetValue = 0.4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(600, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "focusPulseOpacity"
+        )
+    } else null
 
-    val animatedScale by animateFloatAsState(
-        targetValue = 1.0f,
-        animationSpec = tween(400, easing = FastOutSlowInEasing),
-        label = "focusEntryScale"
+    val entry = remember { Animatable(FOCUS_ENTRY_SCALE) }
+    LaunchedEffect(state.point) {
+        entry.snapTo(FOCUS_ENTRY_SCALE)
+        entry.animateTo(1f, tween(220, easing = FastOutSlowInEasing))
+    }
+    val radius = animateDpAsState(
+        targetValue = when {
+            state.isExpanded -> 40.dp
+            state.isPinned -> 30.dp
+            else -> 14.dp
+        },
+        animationSpec = tween(250, easing = FastOutSlowInEasing),
+        label = "focusRadius"
+    )
+    val restAlpha = animateFloatAsState(
+        targetValue = if (state.isExpanded || state.isPinned) 1f else 0.75f,
+        animationSpec = tween(250),
+        label = "focusAlpha"
     )
 
     val accent = CameraAccent
+    // All animated values are read while drawing, so they redraw without recomposing the HUD.
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val radiusPx = 40.dp.toPx()
-        val color = if (state.isLocked) accent else Color.White
-        val opacity = if (state.isLocked) 1.0f else pulseOpacity
-        val animatedColor = color.copy(alpha = opacity)
-        
-        withTransform({
-            translate(left = point.x * size.width, top = point.y * size.height)
-            scale(animatedScale, animatedScale, pivot = Offset.Zero)
-        }) {
-            drawCircle(
-                color = animatedColor,
-                radius = radiusPx,
-                center = Offset.Zero,
-                style = Stroke(width = 2.dp.toPx())
-            )
-            
+        val color = if (state.status == FocusStatus.FOCUSED) accent else Color.White
+        val alpha = (pulse?.value ?: 1f) * restAlpha.value
+        val center = Offset(state.point.x * size.width, state.point.y * size.height)
+        val radiusPx = radius.value.toPx() * entry.value
+        val stroke = Stroke(width = 2.dp.toPx())
+
+        // Thin shadow keeps the ring readable on bright scenes.
+        drawCircle(Color.Black.copy(alpha = 0.3f * alpha), radiusPx, center + Offset(0f, 1.dp.toPx()), style = stroke)
+        drawCircle(color.copy(alpha = alpha), radiusPx, center, style = stroke)
+        if (state.isExpanded || state.isPinned) {
             // Subtle inner circle
             drawCircle(
-                color = animatedColor.copy(alpha = opacity * 0.5f),
+                color = color.copy(alpha = alpha * 0.5f),
                 radius = radiusPx * 0.8f,
-                center = Offset.Zero,
+                center = center,
                 style = Stroke(width = 1.dp.toPx())
             )
+        }
+    }
+}
+
+@androidx.compose.ui.tooling.preview.Preview(name = "Focus ring states", widthDp = 240, heightDp = 480)
+@Composable
+private fun FocusRingPreview() {
+    com.fearmikey.camera.ui.theme.ViewfinderTheme {
+        Box(Modifier.fillMaxSize().background(Color(0xFF556B55))) {
+            FocusRing(FocusState(Offset(0.3f, 0.15f)))
+            FocusRing(FocusState(Offset(0.7f, 0.15f), FocusStatus.FOCUSED))
+            FocusRing(FocusState(Offset(0.3f, 0.45f), FocusStatus.FAILED))
+            FocusRing(FocusState(Offset(0.7f, 0.45f), FocusStatus.FOCUSED, isExpanded = false))
+            FocusRing(FocusState(Offset(0.3f, 0.75f), FocusStatus.FOCUSED, isPinned = true, isExpanded = false))
+            FocusRing(FocusState(Offset(0.7f, 0.75f), FocusStatus.FAILED, isExpanded = false))
         }
     }
 }

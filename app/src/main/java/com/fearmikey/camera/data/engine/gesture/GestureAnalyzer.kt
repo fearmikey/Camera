@@ -7,6 +7,8 @@ import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.compose.ui.geometry.Rect
+import com.fearmikey.camera.data.engine.analysis.normalizeDegrees
+import com.fearmikey.camera.data.engine.analysis.rotateNormalized
 import com.fearmikey.camera.data.engine.processing.FaceLocator
 import com.fearmikey.camera.data.engine.processing.NativeVisionBridge
 import kotlin.math.roundToInt
@@ -266,16 +268,6 @@ class GestureAnalyzer(
         const val FACE_TARGET_PX = 110f
         const val PALM_MAX_SIDE = 640
         const val MIN_CROP_PX = 16
-
-        fun normalizeDegrees(d: Int) = ((d % 360) + 360) % 360
-
-        /** Rotates a normalized rect clockwise by a multiple of 90 degrees within the unit square. */
-        fun rotateNormalized(r: RectF, degreesCw: Int): RectF = when (normalizeDegrees(degreesCw)) {
-            90 -> RectF(1f - r.bottom, r.left, 1f - r.top, r.right)
-            180 -> RectF(1f - r.right, 1f - r.bottom, 1f - r.left, 1f - r.top)
-            270 -> RectF(r.top, 1f - r.right, r.bottom, 1f - r.left)
-            else -> RectF(r)
-        }
 
         /** Maps [inner], normalized within this rect, to this rect's coordinate space. */
         fun RectF.subRect(inner: RectF) = RectF(

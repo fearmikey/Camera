@@ -20,7 +20,14 @@ import java.util.Locale
  */
 class MediaSaver(private val context: Context) {
 
-    fun saveJpeg(bitmap: Bitmap, prefix: String, location: Location? = null, quality: Int = 95): Uri? {
+    /** [userComment]: optional EXIF user comment (Portrait's capture note). */
+    fun saveJpeg(
+        bitmap: Bitmap,
+        prefix: String,
+        location: Location? = null,
+        quality: Int = 95,
+        userComment: String? = null,
+    ): Uri? {
         val now = System.currentTimeMillis()
         val name = "${prefix}_" + FILE_DATE.format(Date(now))
         val values = ContentValues().apply {
@@ -38,7 +45,7 @@ class MediaSaver(private val context: Context) {
                     throw IllegalStateException("JPEG compression failed")
                 }
             } ?: throw IllegalStateException("Unable to open output stream")
-            writeExif(uri, now, location)
+            writeExif(uri, now, location, userComment)
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             uri
         } catch (e: Exception) {
@@ -62,7 +69,7 @@ class MediaSaver(private val context: Context) {
         put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_PATH)
     }
 
-    private fun writeExif(uri: Uri, timestamp: Long, location: Location?) {
+    private fun writeExif(uri: Uri, timestamp: Long, location: Location?, userComment: String?) {
         try {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
@@ -73,6 +80,7 @@ class MediaSaver(private val context: Context) {
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                if (userComment != null) exif.setAttribute(ExifInterface.TAG_USER_COMMENT, userComment)
                 if (location != null) writeGps(exif, location)
                 exif.saveAttributes()
             }

@@ -105,6 +105,9 @@ import com.fearmikey.camera.ui.camera.CameraTopBar
 import com.fearmikey.camera.ui.camera.ExposureSlider
 import com.fearmikey.camera.ui.camera.PermissionRequiredScreen
 import com.fearmikey.camera.ui.camera.CameraAccent
+import com.fearmikey.camera.ui.camera.FocusLockChip
+import com.fearmikey.camera.ui.camera.FocusStatus
+import com.fearmikey.camera.ui.camera.detectViewfinderTaps
 import com.fearmikey.camera.ui.camera.formatZoom
 import com.fearmikey.camera.data.engine.CameraXProvider
 import com.fearmikey.camera.data.engine.Camera2Provider
@@ -445,8 +448,8 @@ fun CameraScreen(
     val zoomGapPx = with(LocalDensity.current) { ZoomControlsGap.toPx() }
 
     if (hasCameraPermission) {
-        // Back leaves a video mode (or Night, Portrait, ...) for Photo instead of closing the app;
-        // in Photo, or while recording/sweeping/processing, it behaves as usual.
+        // Back first ends what is open or running (timer, manual controls, recording, sweep), then
+        // leaves a video mode (or Night, Portrait, ...) for Photo; only idle Photo closes the app.
         androidx.activity.compose.BackHandler(enabled = viewModel.handlesBack(uiState)) { viewModel.onBack() }
         Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { rootTop = it.positionInRoot().y }) {
             CameraPreview(
@@ -463,8 +466,13 @@ fun CameraScreen(
                 levelFlow = viewModel.levelState,
                 focusFlow = viewModel.focusState,
                 gestureFlow = viewModel.gestureState,
+                // Portrait brackets the faces itself; a second, thin box around the same face
+                // only looks like a glitch.
+                showGestureFace = uiState.currentMode != CameraMode.PORTRAIT,
                 onZoomChanged = { viewModel.setZoom(it) },
                 onFocusAt = { x, y -> viewModel.focusAt(x, y) },
+                onLockFocusAt = { x, y -> viewModel.lockFocusAt(x, y) },
+                onReleaseFocus = { viewModel.releaseFocus() },
                 exposureIndex = uiState.exposureIndex,
                 exposureRange = remember(uiState.capabilities?.exposureRange) {
                     uiState.capabilities?.exposureRange?.let { it.lower..it.upper } ?: 0..0
@@ -473,23 +481,50 @@ fun CameraScreen(
                 onExposureChange = { viewModel.setExposureIndex(it) },
                 // Gesture callbacks read the latest state when they fire instead of capturing
                 // uiState, so they stay the same instance and CameraPreview can skip recomposing.
-                onDoubleTap = { if (viewModel.uiState.value.userPreferences.doubleTapSwitch) viewModel.toggleCamera() },
+                onDoubleTap = {
+                    val enabled = viewModel.uiState.value.userPreferences.doubleTapSwitch
+                    if (enabled) viewModel.toggleCamera()
+                    enabled
+                },
                 onPreviewViewReady = { previewView = it },
+                // Night capture: the frozen viewfinder stays sharp behind the hold-still UI.
+                holdSharp = uiState.isHoldStillCapture,
+                isHoldSharpNow = { viewModel.uiState.value.isHoldStillCapture },
                 recordingPreview = {
-                    // Camera2 recordings release CameraX: their own live view replaces the PreviewView.
-                    if (CameraModes.isCamera2Video(uiState.currentMode)) {
+                    // Camera2 recordings and Night bursts release CameraX: their own live view
+                    // replaces the PreviewView. One call site, so switching between these modes
+                    // keeps the same TextureView (and the target the engine holds).
+                    val camera2Video = CameraModes.isCamera2Video(uiState.currentMode)
+                    // Wherever the next shot can be a Night capture (the view must exist before it starts).
+                    val nightLiveView = uiState.currentMode == CameraMode.NIGHT_SIGHT ||
+                        uiState.modeCaps.effectiveLightMode == LightMode.AUTO_NIGHT_SIGHT || uiState.isHoldStillCapture
+                    if (camera2Video || nightLiveView) {
                         val timeLapse = uiState.currentMode == CameraMode.TIME_LAPSE
                         com.fearmikey.camera.ui.camera.RecordingPreview(
                             previewView = previewView,
-                            isRecording = uiState.isRecording,
-                            fallbackText = if (timeLapse) "Recording time lapse\nKeep the phone steady" else "Recording slow motion",
+                            isRecording = uiState.isRecording || uiState.isHoldStillCapture,
+                            // Night without a live view falls back to CameraPreview's sharp frozen frame.
+                            fallbackText = when {
+                                !camera2Video -> null
+                                timeLapse -> "Recording time lapse\nKeep the phone steady"
+                                else -> "Recording slow motion"
+                            },
                             hint = if (timeLapse) "Keep the phone steady" else null,
                             onTarget = { viewModel.setRecordingPreview(it) },
                             modifier = Modifier.fillMaxSize(),
+                            mirror = uiState.isFrontCamera,
                         )
                     }
                 },
                 viewfinderOverlay = {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = uiState.canFinishCaptureEarly,
+                        enter = fadeIn(tween(180)),
+                        exit = fadeOut(tween(160)),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        com.fearmikey.camera.ui.camera.NightCaptureReticle(viewModel.captureMotion)
+                    }
                     if (uiState.currentMode == CameraMode.PHOTO && uiState.userPreferences.scanQrCodes) {
                         com.fearmikey.camera.ui.camera.CodeOutlineOverlay(
                             frameFlow = viewModel.codeScanFrame,
@@ -497,7 +532,7 @@ fun CameraScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    if (uiState.currentMode == CameraMode.PORTRAIT && !uiState.isProcessing) {
+                    if (uiState.currentMode == CameraMode.PORTRAIT) {
                         com.fearmikey.camera.ui.camera.PortraitFaceOverlay(
                             frameFlow = viewModel.portraitFaces,
                             previewView = previewView,
@@ -505,9 +540,12 @@ fun CameraScreen(
                         )
                     }
                     if (uiState.currentMode == CameraMode.PANORAMA) {
+                        // Only read while drawing the guide's horizon line (no recomposition).
+                        val panoramaLevel = viewModel.levelState.collectAsState()
                         ReadInOwnScope(panoramaProgress) { progress ->
                         com.fearmikey.camera.ui.camera.PanoramaViewfinderGuide(
                             progress = progress,
+                            roll = { panoramaLevel.value.roll },
                             capturing = uiState.isPanoramaCapturing,
                             showIdleHint = uiState.backgroundTaskMessage == null,
                             // The corner preview hangs into the viewfinder (strip top is 8dp under
@@ -571,7 +609,7 @@ fun CameraScreen(
                 },
                 onFlashClick = { viewModel.cycleFlash() },
                 onTimerClick = { viewModel.setShowSettingsSheet(true) },
-                chipsEnabled = !uiState.isRecording,
+                chipsEnabled = !uiState.isRecording && !uiState.isSlowCapture,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = systemBarsPadding.calculateTopPadding(), start = 12.dp, end = 12.dp)
@@ -624,10 +662,16 @@ fun CameraScreen(
                 isRecording = uiState.isRecording,
                 isPaused = uiState.isPaused,
                 isProcessing = uiState.isProcessing,
+                savingInBackground = uiState.pendingSaves > 0,
                 isPanoramaCapturing = uiState.isPanoramaCapturing,
                 captureProgress = uiState.captureProgress,
-                nightShutter = caps.autoNightActive && !uiState.isProcessing,
-                showCaptureProgress = uiState.isProcessing && uiState.showsCaptureProgress,
+                // Night mode always takes a night shot; Photo only when Auto Night sees a dark scene.
+                nightShutter = (uiState.currentMode == CameraMode.NIGHT_SIGHT || caps.autoNightActive) &&
+                    !uiState.isProcessing,
+                // Night: a stop square while frames are exposed, the progress ring once it merges.
+                showCaptureProgress = uiState.isProcessing && uiState.showsCaptureProgress && !uiState.canFinishCaptureEarly,
+                stopCapture = uiState.canFinishCaptureEarly,
+                captureLocked = uiState.isSlowCapture,
                 supportsQuickTake = caps.supportsQuickTake,
                 supportsVideoSnapshot = caps.supportsVideoSnapshot,
                 manualControlsAvailable = caps.offersAdjustments,
@@ -715,7 +759,10 @@ fun CameraScreen(
                 },
                 onPortraitApertureChange = { viewModel.updatePortraitAperture(it) },
                 zoomLabelScale = uiState.zoomLabelScale,
-                overrideContent = if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
+                overrideContent = if (uiState.isHoldStillCapture) {
+                    // Night capture: the countdown dial takes the zoom row's place.
+                    { com.fearmikey.camera.ui.camera.NightCaptureDial(uiState.captureStage) }
+                } else if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
                     {
                         ProToolControl(
                             tool = activeProTool,
@@ -800,7 +847,7 @@ fun CameraScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        // Determinate once the engine reports progress (Portrait reports none).
+                        // Determinate once the engine reports progress.
                         if (uiState.showsCaptureProgress && uiState.captureProgress > 0f) {
                             val shown by animateFloatAsState(uiState.captureProgress, label = "overlayProgress")
                             CircularProgressIndicator(progress = { shown }, color = CameraAccent)
@@ -810,9 +857,7 @@ fun CameraScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                         val processingText = when (runningPipeline) {
                             com.fearmikey.camera.domain.model.CapturePipeline.HDR -> "Merging HDR exposures..."
-                            com.fearmikey.camera.domain.model.CapturePipeline.NIGHT -> "Hold still... merging night shot"
                             com.fearmikey.camera.domain.model.CapturePipeline.LONG_EXPOSURE -> "Hold still... capturing long exposure"
-                            com.fearmikey.camera.domain.model.CapturePipeline.PORTRAIT -> "Blurring background..."
                             else -> "Processing..."
                         }
                         Text(processingText, color = Color.White)
@@ -831,6 +876,26 @@ fun CameraScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = systemBarsPadding.calculateTopPadding() + com.fearmikey.camera.ui.camera.TopBarHeight + 8.dp)
+                )
+            }
+
+            // Night capture: "Hold still" at the top of the viewfinder (reticle and countdown dial:
+            // CameraPreview's viewfinderOverlay and the zoom row's overrideContent).
+            var nightProcessing by remember { mutableStateOf(false) }
+            if (uiState.isHoldStillCapture) {
+                nightProcessing = uiState.captureStage?.phase == com.fearmikey.camera.domain.model.CapturePhase.PROCESSING
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = uiState.isHoldStillCapture,
+                enter = fadeIn(tween(200)) + androidx.compose.animation.slideInVertically(tween(260)) { -it / 2 },
+                exit = fadeOut(tween(160)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = systemBarsPadding.calculateTopPadding() + com.fearmikey.camera.ui.camera.TopBarHeight + 14.dp)
+            ) {
+                com.fearmikey.camera.ui.camera.NightCaptureStatusPill(
+                    processing = nightProcessing,
+                    motionFlow = viewModel.captureMotion,
                 )
             }
 
@@ -941,17 +1006,35 @@ fun CameraPreview(
     levelFlow: StateFlow<com.fearmikey.camera.ui.camera.LevelState>,
     focusFlow: StateFlow<FocusState?>,
     gestureFlow: StateFlow<com.fearmikey.camera.ui.camera.GestureOverlayState>,
+    /** The palm timer's outline around the face it tracks; off where a mode marks faces itself. */
+    showGestureFace: Boolean = true,
     onZoomChanged: (Float) -> Unit,
+    /** Tap at a normalized viewfinder position: focus and meter there. */
     onFocusAt: (Float, Float) -> Unit,
+    /** Long-press at a normalized viewfinder position: AE/AF lock. */
+    onLockFocusAt: (Float, Float) -> Unit = { _, _ -> },
+    /** The "AE/AF lock" chip was tapped. */
+    onReleaseFocus: () -> Unit = {},
     onBindToLifecycle: (androidx.lifecycle.LifecycleOwner, androidx.camera.core.Preview.SurfaceProvider, com.fearmikey.camera.data.engine.MeteringPointProvider) -> Unit,
     onModeSwiped: (Float) -> Unit = {},
     exposureIndex: Int = 0,
     exposureRange: IntRange = 0..0,
     exposureStep: Float = 0f,
     onExposureChange: (Int) -> Unit = {},
-    onDoubleTap: () -> Unit = {},
+    /** A second tap right after the first; false when double-tap does nothing (it is then a tap). */
+    onDoubleTap: () -> Boolean = { false },
     /** Receives the PreviewView once it is created (for mapping analysis coordinates onto it). */
     onPreviewViewReady: (PreviewView) -> Unit = {},
+    /**
+     * The frame held while the camera is away from CameraX is shown sharp instead of blurred:
+     * a Night capture keeps the (frozen) viewfinder visible behind its hold-still UI.
+     */
+    holdSharp: Boolean = false,
+    /**
+     * [holdSharp] read when the frame is grabbed. That happens in a stream-state callback
+     * which can run before the recomposition that delivers the new [holdSharp].
+     */
+    isHoldSharpNow: () -> Boolean = { holdSharp },
     /** Drawn on top of the viewfinder, sized and centered to it (e.g. the panorama guide). */
     viewfinderOverlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
     /**
@@ -971,7 +1054,9 @@ fun CameraPreview(
     val latestOnZoom by rememberUpdatedState(onZoomChanged)
     val latestOnSwipe by rememberUpdatedState(onModeSwiped)
     val latestOnFocus by rememberUpdatedState(onFocusAt)
+    val latestOnLockFocus by rememberUpdatedState(onLockFocusAt)
     val latestOnDoubleTap by rememberUpdatedState(onDoubleTap)
+    val haptics = LocalHapticFeedback.current
     var totalDragX by remember { mutableFloatStateOf(0f) }
     val focusState by focusFlow.collectAsState()
 
@@ -982,6 +1067,8 @@ fun CameraPreview(
     var heldFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     var streaming by remember { mutableStateOf(false) }
     val heldAlpha = remember { Animatable(0f) }
+    val heldBlur by animateDpAsState(if (holdSharp) 0.dp else 20.dp, tween(220), label = "heldBlur")
+    val latestHoldSharpNow by rememberUpdatedState(isHoldSharpNow)
     DisposableEffect(previewViewRef, lifecycleOwner) {
         val view = previewViewRef ?: return@DisposableEffect onDispose {}
         val observer = androidx.lifecycle.Observer<PreviewView.StreamState> { state ->
@@ -989,7 +1076,7 @@ fun CameraPreview(
                 streaming = true
             } else {
                 streaming = false
-                if (heldFrame == null) heldFrame = snapshotForTransition(view)
+                if (heldFrame == null) heldFrame = snapshotForTransition(view, fullSize = latestHoldSharpNow())
             }
         }
         view.previewStreamState.observe(lifecycleOwner, observer)
@@ -1066,9 +1153,15 @@ fun CameraPreview(
                 .size(previewWidth, previewHeight)
                 .onGloballyPositioned { onViewfinderBottom(it.positionInRoot().y + it.size.height) }
                 .pointerInput(Unit) {
-                    detectTapGestures(
+                    // Tap focuses at once, a second tap flips the camera (if enabled), holding
+                    // locks focus and exposure (FocusControls.kt).
+                    detectViewfinderTaps(
+                        onTap = { offset -> latestOnFocus(offset.x / size.width, offset.y / size.height) },
                         onDoubleTap = { latestOnDoubleTap() },
-                        onTap = { offset -> latestOnFocus(offset.x / size.width, offset.y / size.height) }
+                        onLongPress = { offset ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            latestOnLockFocus(offset.x / size.width, offset.y / size.height)
+                        },
                     )
                 }
         ) {
@@ -1101,7 +1194,7 @@ fun CameraPreview(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer { alpha = heldAlpha.value }
-                        .blur(20.dp)
+                        .blur(heldBlur)
                 )
             }
 
@@ -1114,15 +1207,34 @@ fun CameraPreview(
                 focusFlow = focusFlow,
                 gestureFlow = gestureFlow,
                 isFrontCamera = isFrontCamera,
+                showGestureFace = showGestureFace,
                 modifier = Modifier.fillMaxSize()
             )
             viewfinderOverlay()
 
-            // Brightness slider beside the focus ring (flips to the left near the right edge).
             focusState?.let { focus ->
-                if (exposureRange.first < exposureRange.last) {
-                    val ringX = previewWidth * focus.point.x
-                    val ringY = previewHeight * focus.point.y
+                val ringX = previewWidth * focus.point.x
+                val ringY = previewHeight * focus.point.y
+                // Long-press lock: its label sits under the ring (above it near the bottom edge)
+                // and releases the lock when tapped.
+                if (focus.isPinned && focus.status == FocusStatus.FOCUSED) {
+                    val chipWidth = 110.dp
+                    val chipHeight = 40.dp
+                    val below = ringY + 44.dp
+                    val chipY = if (below + chipHeight > previewHeight) ringY - 44.dp - chipHeight else below
+                    FocusLockChip(
+                        onRelease = onReleaseFocus,
+                        modifier = Modifier
+                            .offset(
+                                x = (ringX - chipWidth / 2).coerceIn(0.dp, (previewWidth - chipWidth).coerceAtLeast(0.dp)),
+                                y = chipY.coerceAtLeast(0.dp),
+                            )
+                            .size(chipWidth, chipHeight)
+                    )
+                }
+                // Brightness slider beside the full-size focus ring (flips to the left near the
+                // right edge); gone once the ring has shrunk to its marker.
+                if (focus.isExpanded && exposureRange.first < exposureRange.last) {
                     val sliderX = if (focus.point.x > 0.75f) ringX - 100.dp else ringX + 52.dp
                     val sliderY = (ringY - 90.dp).coerceIn(0.dp, (previewHeight - 170.dp).coerceAtLeast(0.dp))
                     ExposureSlider(
@@ -1197,11 +1309,13 @@ fun RotatableIcon(
 }
 
 /**
- * Small, blurred-ready copy of the current viewfinder frame for [CameraPreview]'s rebind
- * cross-fade (quarter size: it is shown blurred, so detail is irrelevant). Null if no frame.
+ * Copy of the current viewfinder frame for [CameraPreview]'s rebind cross-fade. Quarter size
+ * (it is shown blurred, so detail is irrelevant) unless [fullSize]: a Night capture shows it
+ * sharp for seconds. Null if no frame.
  */
-private fun snapshotForTransition(view: PreviewView): ImageBitmap? = try {
+private fun snapshotForTransition(view: PreviewView, fullSize: Boolean = false): ImageBitmap? = try {
     view.bitmap?.let { full ->
+        if (fullSize) return@let full.asImageBitmap()
         val small = android.graphics.Bitmap.createScaledBitmap(
             full, (full.width / 4).coerceAtLeast(1), (full.height / 4).coerceAtLeast(1), true
         )
@@ -1637,10 +1751,16 @@ fun CameraControls(
     orientation: Int,
     onModeSelected: (CameraMode) -> Unit,
     onCapture: () -> Unit,
-    /** Auto Night will take the next shot: moon on the shutter. */
+    /** A photo is still being finished behind the free shutter (Portrait): thumbnail spinner. */
+    savingInBackground: Boolean = false,
+    /** The next shot is a night shot (Night mode, or Auto Night in the dark): moon on the shutter. */
     nightShutter: Boolean = false,
     /** A multi-frame capture is running: the ring shows [captureProgress]. */
     showCaptureProgress: Boolean = false,
+    /** A Night capture is exposing: the shutter is a stop button that finishes it early. */
+    stopCapture: Boolean = false,
+    /** A slow capture holds the camera: modes, photo/video, settings, gallery and flip are locked. */
+    captureLocked: Boolean = false,
     /** Holding the shutter records (QuickTake / hold-to-record); otherwise a hold is a tap. */
     supportsQuickTake: Boolean = true,
     /** The right button takes a still while recording (CameraX video only). */
@@ -1671,7 +1791,7 @@ fun CameraControls(
     val idle = !isPanoramaCapturing
     val chromeAlpha by animateFloatAsState(if (idle) 1f else 0f, label = "panoChrome")
     // While recording, modes, photo/video and settings are locked (they would rebind the camera).
-    val canSwitch = idle && !isRecording
+    val canSwitch = idle && !isRecording && !captureLocked
     val switchAlpha by animateFloatAsState(if (canSwitch) 1f else if (idle) 0.38f else 0f, label = "switchChrome")
     // The fades are read in the draw phase (graphicsLayer), so they don't recompose the
     // controls on every animation frame.
@@ -1696,7 +1816,7 @@ fun CameraControls(
                     .then(chromeFade)
                     .clip(ControlSquareShape)
                     .background(darkGray)
-                    .clickable(enabled = idle) { 
+                    .clickable(enabled = idle && !captureLocked) { 
                         if (isRecording) {
                             if (isPaused) onResume() else onPause()
                         } else {
@@ -1720,7 +1840,8 @@ fun CameraControls(
                             lastCapturedUri?.let { uri ->
                                 MediaThumbnail(uri = uri, modifier = Modifier.fillMaxSize())
                             }
-                            if (isProcessing) {
+                            // No spinner while a Night capture exposes (its dial counts down).
+                            if ((isProcessing && !stopCapture) || savingInBackground) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(28.dp),
                                     strokeWidth = 3.dp,
@@ -1747,6 +1868,7 @@ fun CameraControls(
                     isRecording = isRecording,
                     isPanoramaCapturing = isPanoramaCapturing,
                     progress = captureProgress.takeIf { showCaptureProgress },
+                    stopCapture = stopCapture,
                     onCapture = onCapture,
                     // Hold = QuickTake in Photo/Portrait, hold-to-record in Video; elsewhere a tap.
                     onLongPressStart = if (supportsQuickTake) onQuickTakeStart else null,
@@ -1777,7 +1899,7 @@ fun CameraControls(
                     .graphicsLayer { alpha = if (snapshotHidden) 0f else chromeAlpha }
                     .clip(ControlSquareShape)
                     .background(darkGray)
-                    .clickable(enabled = idle && !snapshotHidden) { if (isRecording) onVideoSnapshot() else onFlipCamera() },
+                    .clickable(enabled = idle && !snapshotHidden && !captureLocked) { if (isRecording) onVideoSnapshot() else onFlipCamera() },
                 contentAlignment = Alignment.Center
             ) {
                 androidx.compose.animation.Crossfade(isRecording, animationSpec = tween(200), label = "rightButton") { recording ->

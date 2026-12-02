@@ -9,14 +9,18 @@
 #include <android/log.h>
 
 #include <opencv2/core.hpp>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/photo.hpp>
 #include <opencv2/objdetect.hpp>
 
+#include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
+#include "PortraitSegNet.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -659,9 +663,25 @@ double angleBetween(const cv::Point& s, const cv::Point& f, const cv::Point& e) 
     return std::acos(std::clamp(a.dot(b) / denom, -1.0, 1.0));
 }
 
+// OpenCV's worker threads (its parallel_for_ pool, which the networks and filters run on).
+// The default is one per core, but the stripes of a loop are only as fast as the slowest
+// core they land on, and the phone's little cores are needed by the camera anyway: measured
+// on a Pixel 10 Pro XL (Tensor G5, 1 + 5 + 2 cores), 4 threads ran both Portrait networks
+// faster than 8 and the Portrait capture pipeline equally fast.
+constexpr int kOpenCvThreads = 4;
+
+double millisSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
 }  // namespace
 
 extern "C" {
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
+    cv::setNumThreads(kOpenCvThreads);
+    return JNI_VERSION_1_6;
+}
 
 // ===========================================================================
 // Night mode / Long exposure
@@ -819,10 +839,173 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
 }
 
 // ===========================================================================
-// Portrait: face-seeded segmentation + lens bokeh, in place (PortraitEngine.cpp)
+// Portrait: person segmentation (PortraitSegNet.cpp, else face-seeded GrabCut) + lens
+// bokeh, in place (PortraitEngine.cpp)
 // ===========================================================================
 
+// Both models arrive as direct ByteBuffers (native memory: the depth model is 67 MB, too much
+// for the Java heap); OpenCV copies what it keeps, so the buffer can be dropped afterwards.
 JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadPortraitModel(
+        JNIEnv* env, jobject, jobject model) {
+    const void* bytes = model ? env->GetDirectBufferAddress(model) : nullptr;
+    const jlong size = bytes ? env->GetDirectBufferCapacity(model) : 0;
+    const bool ok = size > 0 && portrait::loadSegmentationModel(static_cast<const char*>(bytes), static_cast<size_t>(size));
+    if (!ok) LOGE("Portrait: segmentation model failed to load (%lld bytes)", static_cast<long long>(size));
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadPortraitDepthModel(
+        JNIEnv* env, jobject, jobject model) {
+    const void* bytes = model ? env->GetDirectBufferAddress(model) : nullptr;
+    const jlong size = bytes ? env->GetDirectBufferCapacity(model) : 0;
+    const bool ok = size > 0 && portrait::loadDepthModel(static_cast<const char*>(bytes), static_cast<size_t>(size));
+    if (!ok) LOGE("Portrait: depth model failed to load (%lld bytes)", static_cast<long long>(size));
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Live blur preview: writes the premultiplied background-blur overlay for [frame] into
+// [overlay] (same size). [farness] (may be null) is what nativePortraitPreviewDepth returned
+// for a recent frame: with it the blur is graded by distance. False without a loaded model or
+// on failure.
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitPreview(
+        JNIEnv* env, jobject, jobject frame, jobject overlay, jfloat strength, jfloatArray farness) {
+    // {width, height, values...}; anything else counts as none.
+    std::vector<jfloat> far;
+    cv::Mat farMat;
+    if (farness) {
+        const jsize n = env->GetArrayLength(farness);
+        if (n > 2) {
+            far.resize(static_cast<size_t>(n));
+            env->GetFloatArrayRegion(farness, 0, n, far.data());
+            const int w = static_cast<int>(far[0]), h = static_cast<int>(far[1]);
+            if (w > 0 && h > 0 && static_cast<jsize>(w) * h == n - 2) farMat = cv::Mat(h, w, CV_32F, far.data() + 2);
+        }
+    }
+
+    LockedBitmap in(env, frame);
+    LockedBitmap out(env, overlay);
+    if (!in.ok() || !out.ok() || in.mat().size() != out.mat().size()) return JNI_FALSE;
+    try {
+        // All of it on the calling thread: OpenCV runs a parallel_for_ inside another one
+        // serially, so this outer single-stripe loop keeps the network's layers off the
+        // worker threads. Spread over workers, each is busy a fraction of the time, and the
+        // phone runs threads that are mostly idle on slow cores at low clock rates (measured
+        // on a Pixel 10 Pro XL: 12-24 ms per frame back to back, 100 ms at one frame per
+        // camera frame). One thread that is busy nearly all the time is clocked up instead.
+        // While it runs, parallel loops on other threads are serial too (the flag is global):
+        // fine for the depth thread, and the analyzer pauses during a capture.
+        bool ok = false;
+        double networkTime = 0, overlayTime = 0;
+        cv::parallel_for_(cv::Range(0, 1), [&](const cv::Range&) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const cv::Mat subjectProb = portrait::personProbability(in.mat());
+            if (subjectProb.empty()) return;
+            networkTime = millisSince(t0);
+            const auto t1 = std::chrono::steady_clock::now();
+            portrait::renderPreviewOverlay(in.mat(), subjectProb, strength, out.mat(), &farMat);
+            overlayTime = millisSince(t1);
+            ok = true;
+        });
+        if (!ok) return JNI_FALSE;
+
+        // Where the time goes, now and then (one analyzer thread calls this at a time).
+        static int frames = 0;
+        static double networkMs = 0, overlayMs = 0;
+        networkMs += networkTime;
+        overlayMs += overlayTime;
+        if (++frames == 90) {
+            LOGI("Portrait preview: network %.1f ms, overlay %.1f ms per frame, %s blur, on one thread",
+                 networkMs / frames, overlayMs / frames, farMat.empty() ? "uniform" : "graded");
+            frames = 0;
+            networkMs = overlayMs = 0;
+        }
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        LOGE("Portrait preview failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+// Live blur grading: how far the background of [frame] (as nativePortraitPreview gets it) is
+// from the people in it (portrait::previewFarness), as {width, height, values...}. Runs both
+// networks, so it is far slower than a preview frame. Null without the models, on failure, or
+// when the depth shows no usable range.
+JNIEXPORT jfloatArray JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitPreviewDepth(
+        JNIEnv* env, jobject, jobject frame) {
+    LockedBitmap in(env, frame);
+    if (!in.ok()) return nullptr;
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const cv::Mat subjectProb = portrait::personProbability(in.mat());
+        if (subjectProb.empty()) return nullptr;
+        const cv::Mat disparity = portrait::relativeDisparity(in.mat());
+        if (disparity.empty()) return nullptr;
+        const cv::Mat far = portrait::previewFarness(subjectProb, disparity, in.mat().size());
+        static int runs = 0;
+        if (runs++ % 10 == 0) LOGI("Portrait preview depth: %.0f ms, %s", millisSince(t0), far.empty() ? "no usable range" : "graded");
+        if (far.empty()) return nullptr;
+
+        std::vector<jfloat> packed;
+        packed.reserve(far.total() + 2);
+        packed.push_back(static_cast<jfloat>(far.cols));
+        packed.push_back(static_cast<jfloat>(far.rows));
+        for (int r = 0; r < far.rows; ++r) {
+            const float* row = far.ptr<float>(r);
+            packed.insert(packed.end(), row, row + far.cols);
+        }
+        jfloatArray result = env->NewFloatArray(static_cast<jsize>(packed.size()));
+        if (result) env->SetFloatArrayRegion(result, 0, static_cast<jsize>(packed.size()), packed.data());
+        return result;
+    } catch (const std::exception& e) {
+        LOGE("Portrait preview depth failed: %s", e.what());
+        return nullptr;
+    }
+}
+
+// How far the picture moved since the previous analysis frame, as a fraction of the frame's
+// long side: the fastest-moving part of a 4 x 4 grid, so a person moving in front of a still
+// room counts as much as the whole view panning. [rgba] is the frame's RGBA_8888 plane (a
+// direct buffer, rows [rowStride] bytes apart); [state] (portrait::kFrameMotionStateSize
+// floats, the caller's, zeroed to start over) carries the previous frame's thumbnail. -1 for
+// the first frame, a new frame size, or bad arguments. See portrait::frameMotion.
+JNIEXPORT jfloat JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameMotion(
+        JNIEnv* env, jobject, jobject rgba, jint width, jint height, jint rowStride, jfloatArray state) {
+    constexpr int kStateSize = portrait::kFrameMotionStateSize;
+    auto* pixels = static_cast<uint8_t*>(rgba ? env->GetDirectBufferAddress(rgba) : nullptr);
+    if (!pixels || width < 64 || height < 64 || rowStride < width * 4 || !state) return -1.f;
+    if (env->GetDirectBufferCapacity(rgba) < static_cast<jlong>(rowStride) * (height - 1) + width * 4LL) return -1.f;
+    if (env->GetArrayLength(state) < kStateSize) return -1.f;
+    try {
+        const cv::Mat frame(height, width, CV_8UC4, pixels, static_cast<size_t>(rowStride));
+        // The Kotlin array has a fixed size; the engine's state is as long as its thumbnail.
+        std::vector<float> previous(static_cast<size_t>(kStateSize));
+        env->GetFloatArrayRegion(state, 0, kStateSize, previous.data());
+        const int tw = static_cast<int>(previous[0]), th = static_cast<int>(previous[1]);
+        if (tw > 0 && th > 0 && 2 + tw * th <= kStateSize) {
+            previous.resize(static_cast<size_t>(2 + tw * th));
+        } else {
+            previous.clear();
+        }
+        const float moved = portrait::frameMotion(frame, previous);
+        if (previous.size() <= static_cast<size_t>(kStateSize)) {
+            env->SetFloatArrayRegion(state, 0, static_cast<jsize>(previous.size()), previous.data());
+        }
+        return moved;
+    } catch (const std::exception& e) {
+        LOGE("Frame motion failed: %s", e.what());
+        return -1.f;
+    }
+}
+
+// Returns 0 on failure, else bit flags: 1 = done, 2 = the network made the subject mask, 8 =
+// no face: the subject is what is at the distance in focus (2 | 8: the network's mask merged
+// with it; neither: GrabCut), 4 = the blur is graded by depth (else uniform).
+JNIEXPORT jint JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitBokeh(
         JNIEnv* env, jobject, jobject bitmap, jfloatArray faceBoxes, jfloat strength) {
     std::vector<cv::Rect2f> faces;
@@ -837,15 +1020,20 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
     }
 
     LockedBitmap bmp(env, bitmap);
-    if (!bmp.ok()) return JNI_FALSE;
+    if (!bmp.ok()) return 0;
     try {
+        // Each is empty without its model or when inference fails: GrabCut / uniform blur then.
+        const cv::Mat subjectProb = portrait::personProbability(bmp.mat());
+        const cv::Mat disparity = portrait::relativeDisparity(bmp.mat());
         portrait::Stats stats;
-        portrait::renderBokeh(bmp.mat(), faces, strength, &stats);
-        LOGI("Portrait: faces=%d noise=%.2f subject=%.2f", stats.faces, stats.noiseSigma, stats.subjectArea);
-        return JNI_TRUE;
+        portrait::renderBokeh(bmp.mat(), faces, strength, &stats, nullptr, &subjectProb, &disparity);
+        LOGI("Portrait: faces=%d mask=%s blur=%s noise=%.2f subject=%.2f agreement=%.2f", stats.faces,
+             stats.network ? (stats.byDepth ? "network+depth" : "network") : stats.byDepth ? "depth" : "grabcut",
+             stats.graded ? "graded" : "uniform", stats.noiseSigma, stats.subjectArea, stats.networkDepthAgreement);
+        return 1 | (stats.network ? 2 : 0) | (stats.graded ? 4 : 0) | (stats.byDepth ? 8 : 0);
     } catch (const std::exception& e) {  // cv::Exception, std::bad_alloc
         LOGE("Portrait failed: %s", e.what());
-        return JNI_FALSE;
+        return 0;
     }
 }
 

@@ -34,6 +34,8 @@ import androidx.lifecycle.LifecycleOwner
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import com.fearmikey.camera.data.engine.processing.ImageProcessor
 import com.fearmikey.camera.data.engine.processing.NightStacker
+import com.fearmikey.camera.domain.model.CapturePhase
+import com.fearmikey.camera.domain.model.CaptureStage
 import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
@@ -88,12 +90,22 @@ class Camera2Provider(
     @Volatile private var viewfinderWOverH: Float? = null
     /** Last tap (normalized viewfinder position) until cancelFocus or a camera switch. */
     @Volatile private var focusPoint: Pair<Float, Float>? = null
+    /** Lens position (diopters) of a long-press lock (setLockedFocusDistance); null without one. */
+    @Volatile private var lockedFocusDistance: Float? = null
 
     @Volatile private var progressListener: ((Float) -> Unit)? = null
 
     private fun reportProgress(progress: Float) {
         progressListener?.invoke(progress.coerceIn(0f, 1f))
     }
+
+    @Volatile private var stageListener: ((CaptureStage) -> Unit)? = null
+
+    /**
+     * Ends the running stack's burst early (set by captureStack while it runs; must be run on
+     * the background thread, see [finishCaptureEarly]).
+     */
+    @Volatile private var stackStopper: (() -> Unit)? = null
 
     // Recording state (Slow motion, Time lapse). Only touched on the background thread: start,
     // stop, pause and abort are all posted there, so a stop can't race a start that is still
@@ -197,6 +209,7 @@ class Camera2Provider(
         if (cameraSelector != currentCameraSelector) {
             currentZoomRatio = 1f
             focusPoint = null
+            lockedFocusDistance = null
         }
         currentCameraSelector = cameraSelector
     }
@@ -365,6 +378,9 @@ class Camera2Provider(
      * (CONTROL_ZOOM_RATIO), so zoom needs no correction. Null without a tap or region support.
      */
     private fun tapMetering(chars: CameraCharacteristics): TapMetering? {
+        // A long-press lock replaces the tap: the picture has been recomposed since, so the
+        // spot now shows something else. The lens position is reused and the frame metered whole.
+        if (lockedFocus(chars) != null) return null
         val (x, y) = focusPoint ?: return null
         val active = chars[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE] ?: return null
         val maxAf = chars[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0
@@ -401,6 +417,23 @@ class Camera2Provider(
         }
     }
 
+    /**
+     * Lens position (diopters) to shoot with under the viewfinder's long-press lock; null
+     * without a lock, or where the lens can't be set (the tapped spot is then focused as usual).
+     */
+    private fun lockedFocus(chars: CameraCharacteristics): Float? {
+        val distance = lockedFocusDistance ?: return null
+        val nearest = chars[CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE] ?: 0f
+        val settable = nearest > 0f && chars[CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES]
+            ?.contains(CameraMetadata.CONTROL_AF_MODE_OFF) == true
+        return if (settable) distance.coerceIn(0f, nearest) else null
+    }
+
+    private fun applyLockedFocus(builder: CaptureRequest.Builder, distance: Float) {
+        builder[CaptureRequest.CONTROL_AF_MODE] = CaptureRequest.CONTROL_AF_MODE_OFF
+        builder[CaptureRequest.LENS_FOCUS_DISTANCE] = distance
+    }
+
     /** Small offscreen target used to let AE/AF/AWB converge before a burst. */
     private fun createWarmupSurface(chars: CameraCharacteristics): Pair<SurfaceTexture, Surface> {
         val sizes = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
@@ -435,7 +468,9 @@ class Camera2Provider(
      * [longExposureMetering] lets AE use the slowest frame rate the camera offers, so in the
      * dark it meters with a long exposure instead of maxing out gain at 1/30 s.
      * After a tap ([focusPoint]) AE/AWB meter the tapped spot and AF runs one AUTO scan there
-     * (trigger), waiting for the lens to lock; the burst then keeps that focus.
+     * (trigger), waiting for the lens to lock; the burst then keeps that focus. Under a
+     * long-press lock ([lockedFocus]) the lens is set to the locked position instead and
+     * nothing is scanned.
      */
     private fun warmUp(
         camera: CameraDevice,
@@ -448,6 +483,7 @@ class Camera2Provider(
         val start = System.currentTimeMillis()
         val fired = AtomicBoolean(false)
         val chars = characteristics(camera)
+        val lockedFocus = lockedFocus(chars)
         val tap = tapMetering(chars)
         val tapFocus = tap?.focus == true
         // An AF scan takes longer than continuous AF settling, especially at low frame rates.
@@ -463,6 +499,7 @@ class Camera2Provider(
             }
             applyCommon(this)
             tap?.let { applyTapMetering(this, chars, it) }
+            lockedFocus?.let { applyLockedFocus(this, it) }
         }
         var frames = 0
         session.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
@@ -474,7 +511,8 @@ class Camera2Provider(
                     ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
                 val locked = af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                     af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-                val afDone = af == null || locked || (!tapFocus && (
+                // With the lens set by hand (long-press lock) AF reports INACTIVE: nothing to wait for.
+                val afDone = af == null || lockedFocus != null || locked || (!tapFocus && (
                     af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
                         af == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED))
                 val timedOut = System.currentTimeMillis() - start > timeout
@@ -654,13 +692,25 @@ class Camera2Provider(
         var firstTimestamp = 0L
         var lastTimestamp = 0L
         var done = false
+        // Early finish (finishCaptureEarly) and the countdown estimate.
+        var stopped = false
+        var burstSession: CameraCaptureSession? = null
+        var plannedFrameMs = 0L
+        var firstFrameAtMs = 0L
+        val reportStage = { stage: CaptureStage -> stageListener?.invoke(stage) }
+        reportStage(CaptureStage(CapturePhase.METERING))
 
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
         val (texture, warmup) = createWarmupSurface(chars)
+        // Live view: when the UI offers a preview target (Night), metering and every burst frame
+        // also go to it, so the viewfinder keeps moving while CameraX is away.
+        val live = attachRecordingPreview(liveViewSize(chars, size), chars)
         val cleanup = {
+            stackStopper = null
             reader.close()
             warmup.release()
             texture.release()
+            releaseRecordingPreviewSurface()
             stacker.release()
         }
         val fail = { e: Exception ->
@@ -676,6 +726,9 @@ class Camera2Provider(
         val maybeFinish = finish@{
             if (done || received + dropped < expected) return@finish
             done = true
+            // Finished early: the rest of the burst is not needed (its frames are closed unread).
+            if (stopped) runCatching { burstSession?.abortCaptures() }
+            reportStage(CaptureStage(CapturePhase.PROCESSING))
             try {
                 Log.i(
                     TAG, "${kind.label}: ${stacker.frameCount} merged, $dropped lost, " +
@@ -709,16 +762,36 @@ class Camera2Provider(
             stacker.addFrame(image) // closes the image
             received++
             reportProgress(PROGRESS_METERED + (STACK_PROGRESS_FRAMES_END - PROGRESS_METERED) * received / expected)
+            // Countdown: the measured pace (sensor + alignment) once two frames are in.
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (firstFrameAtMs == 0L) firstFrameAtMs = nowMs
+            val left = expected - received - dropped
+            if (left > 0) {
+                val frameMs = if (received >= 2) (nowMs - firstFrameAtMs) / (received - 1) else plannedFrameMs
+                reportStage(CaptureStage(CapturePhase.EXPOSING, left * frameMs.coerceAtLeast(1L)))
+            }
             maybeFinish()
         }, backgroundHandler)
+
+        // Stop button: merge what has arrived, or the first few frames if it is pressed right
+        // away (a merge of one or two frames would only be noise). Runs on the background thread.
+        stackStopper = stop@{
+            if (done || stopped) return@stop
+            stopped = true
+            expected = (received + dropped).coerceAtLeast(STACK_EARLY_STOP_MIN_FRAMES).coerceAtMost(expected)
+            Log.i(TAG, "${kind.label}: finishing early with $expected frames ($received received)")
+            maybeFinish()
+        }
 
         // runCapture's timeout closes the camera, after which no more frames arrive: free the
         // native accumulator (hundreds of MB at 12 MP) instead of leaking it. Posted after
         // runCapture's own timeout, so it runs second; a merge in progress blocks this thread.
         backgroundHandler?.postDelayed({ fail(java.util.concurrent.TimeoutException("Capture timed out")) }, CAPTURE_TIMEOUT_MS)
 
-        createSession(camera, listOf(warmup, reader.surface), onConfigured = { session ->
-            warmUp(camera, session, warmup, longExposureMetering = true) { meter ->
+        // Meters on [preview] (the live view, or the offscreen surface), then runs the burst.
+        fun meterAndCapture(session: CameraCaptureSession, preview: Surface) {
+            val isLive = preview === live
+            warmUp(camera, session, preview, longExposureMetering = true) { meter ->
                 reportProgress(PROGRESS_METERED)
                 try {
                     val manual = supportsManualSensor(chars) && meter.exposureNs != null && meter.iso != null
@@ -728,7 +801,8 @@ class Camera2Provider(
                         else -> planNight(chars, meter)
                     }
                     if (plan != null) {
-                        expected = plan.frames
+                        // Stopped while still metering: only the minimum number of frames.
+                        expected = if (stopped) minOf(plan.frames, STACK_EARLY_STOP_MIN_FRAMES) else plan.frames
                         digitalGain = plan.digitalGain
                         Log.i(
                             TAG, "${kind.label}: metered ${meter.exposureNs}ns ISO ${meter.iso} boost ${meter.boost} -> " +
@@ -739,6 +813,7 @@ class Camera2Provider(
                     val requests = List(expected) {
                         camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                             addTarget(reader.surface)
+                            if (isLive) addTarget(preview)
                             applyCommon(this)
                             set(CaptureRequest.NOISE_REDUCTION_MODE, stackNoiseReduction(chars))
                             // Sharpening is done once, after the merge.
@@ -758,6 +833,13 @@ class Camera2Provider(
                             }
                         }.build()
                     }
+                    // The stream can be slower than the exposure at this size.
+                    val minFrameNs = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+                        ?.getOutputMinFrameDuration(ImageFormat.YUV_420_888, size)
+                        ?.takeIf { it > 0 } ?: DEFAULT_FRAME_DURATION_NS
+                    plannedFrameMs = maxOf(plan?.frameDurationNs ?: meter.exposureNs ?: 0L, minFrameNs) / 1_000_000
+                    burstSession = session
+                    reportStage(CaptureStage(CapturePhase.EXPOSING, expected * plannedFrameMs))
                     session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                             val ts = result[CaptureResult.SENSOR_TIMESTAMP] ?: return
@@ -775,6 +857,8 @@ class Camera2Provider(
                         }
 
                         override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, target: Surface, frameNumber: Long) {
+                            // A lost live-view buffer costs nothing; only the stack's frames count.
+                            if (target != reader.surface) return
                             Log.w(TAG, "${kind.label} frame $frameNumber: buffer lost")
                             dropped++
                             maybeFinish()
@@ -784,9 +868,45 @@ class Camera2Provider(
                     fail(e)
                 }
             }
-        }, onFailed = {
-            fail(Exception("${kind.label} session configuration failed"))
-        })
+        }
+
+        // With the live view when the UI offers one; if the camera rejects that session, again
+        // with the offscreen surface.
+        fun start(preview: Surface) {
+            val sessionFailed = { cause: Exception? ->
+                if (preview === live) {
+                    Log.w(TAG, "${kind.label} session with live view failed; capturing without it", cause)
+                    start(warmup)
+                } else {
+                    fail(cause ?: Exception("${kind.label} session configuration failed"))
+                }
+            }
+            try {
+                createSession(
+                    camera, listOf(preview, reader.surface),
+                    onConfigured = { session -> meterAndCapture(session, preview) },
+                    onFailed = { sessionFailed(null) },
+                )
+            } catch (e: Exception) {
+                sessionFailed(e)
+            }
+        }
+        start(live ?: warmup)
+    }
+
+    /**
+     * Stream size for a stack's live view: the shape of the [capture] size (the view center-crops
+     * like the photo is cropped), no larger than a guaranteed preview stream.
+     */
+    private fun liveViewSize(chars: CameraCharacteristics, capture: Size): Size {
+        val sizes = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+            ?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+            .filter { it.width <= 1440 && it.height <= 1080 }
+        val aspect = capture.width.toFloat() / capture.height
+        return sizes.filter { kotlin.math.abs(it.width.toFloat() / it.height - aspect) < 0.02f }
+            .maxByOrNull { it.width * it.height }
+            ?: sizes.maxByOrNull { it.width * it.height }
+            ?: Size(640, 480)
     }
 
     /** Applies [plan] (AE off). The post-RAW boost is always set explicitly when supported. */
@@ -991,6 +1111,8 @@ class Camera2Provider(
                         location?.let { set(CaptureRequest.JPEG_GPS_LOCATION, it) }
                         // Keep the focus/exposure warm-up locked on the tapped spot.
                         tap?.let { applyTapMetering(this, chars, it) }
+                        // Long-press lock: same lens position as the warm-up (manual focus still wins).
+                        lockedFocus(chars)?.let { applyLockedFocus(this, it) }
                         applyProConfig(this)
                     }.build()
                     session.capture(request, object : CameraCaptureSession.CaptureCallback() {
@@ -1530,13 +1652,26 @@ class Camera2Provider(
     }
 
     /** Remembers the tap; the next capture meters and focuses there (CameraX reports focus). */
-    override fun focusAt(x: Float, y: Float, onComplete: (Boolean) -> Unit) {
+    override fun focusAt(x: Float, y: Float, lock: Boolean, onComplete: (Boolean) -> Unit) {
         focusPoint = x.coerceIn(0f, 1f) to y.coerceIn(0f, 1f)
+        lockedFocusDistance = null
+    }
+
+    /**
+     * Lens position (diopters) of the viewfinder's long-press lock, or null without one. Set by
+     * HybridCaptureEngine right before a capture: CameraX measured it, and with the picture
+     * recomposed since, focusing on the tapped spot again would hit something else.
+     */
+    fun setLockedFocusDistance(distance: Float?) {
+        lockedFocusDistance = distance
     }
 
     override fun cancelFocus() {
         focusPoint = null
+        lockedFocusDistance = null
     }
+
+    override fun setOnFocusReleasedListener(listener: () -> Unit) {}
 
     override fun setViewfinderAspectRatio(widthOverHeight: Float) {
         if (widthOverHeight > 0f) viewfinderWOverH = widthOverHeight
@@ -1567,8 +1702,21 @@ class Camera2Provider(
     override fun setOnCaptureProgressListener(listener: (Float) -> Unit) {
         progressListener = listener
     }
+
+    /** Called on the Camera2 background thread, like the progress listener. Stacks only. */
+    override fun setOnCaptureStageListener(listener: (CaptureStage) -> Unit) {
+        stageListener = listener
+    }
+
+    override fun finishCaptureEarly() {
+        val stop = stackStopper ?: return
+        backgroundHandler?.post(stop)
+    }
     override fun setOnCodeScanListener(listener: (com.fearmikey.camera.data.engine.analysis.CodeScanFrame) -> Unit) = Unit
     override fun setOnPortraitFacesListener(listener: (com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame) -> Unit) = Unit
+
+    // Camera2 captures (Night, HDR, RAW, ...) hold the camera until they are saved.
+    override fun setOnCaptureHandedOffListener(listener: () -> Unit) = Unit
 
     override fun startPanorama(onSuccess: () -> Unit, onError: (Exception) -> Unit) {
         onError(UnsupportedOperationException("Panorama not supported in Camera2Provider"))
@@ -1595,6 +1743,7 @@ class Camera2Provider(
         const val NIGHT_FRAMES_DARK = 14 // from 150 metered ISO-seconds
         const val NIGHT_FRAMES_MAX = 20 // very dark: the merge brightens by up to 5 EV there
         const val NIGHT_VERY_DARK_ISO_SECONDS = 400.0
+        const val STACK_EARLY_STOP_MIN_FRAMES = 3 // finishCaptureEarly still merges at least this many
         const val LONG_EXPOSURE_FRAMES_MIN = 16
         const val LONG_EXPOSURE_FRAMES_MAX = 32
         const val LONG_EXPOSURE_TARGET_NS = 2_000_000_000L // planned burst length (back-to-back frames)

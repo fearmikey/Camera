@@ -8,6 +8,8 @@
     <!-- Only requested when the user enables "Save location" (framework LocationManager, no Play Services). -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- BackgroundSaveService: a photo still being finished survives leaving the app. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -48,5 +50,11 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.Camera" />
+
+        <!-- Holds the process for the few seconds a Portrait is blurred and saved behind the shutter. -->
+        <service
+            android:name=".BackgroundSaveService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
     </application>
 </manifest>

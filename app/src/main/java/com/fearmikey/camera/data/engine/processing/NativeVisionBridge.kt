@@ -37,10 +37,45 @@ object NativeVisionBridge {
     // HDR: MTB alignment + Mertens exposure fusion. All inputs and output share one size.
     external fun nativeFuseExposures(inputs: Array<Bitmap>, out: Bitmap): Boolean
 
-    // Portrait: face-seeded GrabCut + guided-filter matte + lens bokeh, applied to [bitmap]
-    // in place (PortraitEngine.cpp). [faceBoxes] holds normalized (0..1) {left, top, right,
-    // bottom} per face (empty = centered subject); [strength] 1.0 ~ f/2.8 (PortraitAperture).
-    external fun nativePortraitBokeh(bitmap: Bitmap, faceBoxes: FloatArray, strength: Float): Boolean
+    // Portrait's person-segmentation network (PortraitSegNet.cpp): [model] is the ONNX file's
+    // content in a direct buffer. Loaded once; without it nativePortraitBokeh segments with
+    // GrabCut alone.
+    external fun nativeLoadPortraitModel(model: ByteBuffer): Boolean
+
+    // Portrait's depth network (PortraitDepthNet.cpp), likewise. Without it the blur is uniform.
+    external fun nativeLoadPortraitDepthModel(model: ByteBuffer): Boolean
+
+    // Portrait's live viewfinder blur: fills [overlay] (same size as the small upright [frame])
+    // with the blurred background, alpha = background share (feathered), premultiplied, to be
+    // drawn over the camera preview. With [farness] (nativePortraitPreviewDepth's result for a
+    // recent frame seen the same way up) the blur grows with distance as in the photo; null =
+    // the full blur everywhere. False while no model is loaded.
+    external fun nativePortraitPreview(frame: Bitmap, overlay: Bitmap, strength: Float, farness: FloatArray?): Boolean
+
+    // What grades the live blur: how far the background of the small upright [frame] is from
+    // the people in it, as an opaque array for nativePortraitPreview. Runs the depth network
+    // (a few hundred ms). Null without the models or when the depth shows no usable range.
+    external fun nativePortraitPreviewDepth(frame: Bitmap): FloatArray?
+
+    // How far the picture moved since the previous call, as a fraction of the frame's long side
+    // (the fastest-moving part of the frame, so a person moving in a still room counts).
+    // [rgba] is an analysis frame's RGBA_8888 plane (direct buffer); [state] is a FloatArray of
+    // FRAME_MOTION_STATE_SIZE that the caller keeps between calls (zeroed = start over).
+    // Returns -1 when there is nothing to compare with (first frame, new size, bad buffer).
+    external fun nativeFrameMotion(rgba: ByteBuffer, width: Int, height: Int, rowStride: Int, state: FloatArray): Float
+
+    const val FRAME_MOTION_STATE_SIZE = 2 + 64 * 64
+
+    // Portrait: subject mask (the network's confirmed by a face; without a face what is at the
+    // distance in focus, merged with the network's guess when they fit; else face-seeded
+    // GrabCut) + guided-filter matte + lens bokeh (graded by the depth network's distance,
+    // else uniform), applied to [bitmap] in place (PortraitEngine.cpp). [faceBoxes] holds
+    // normalized (0..1) {left, top, right, bottom} per face (empty = none found); [strength]
+    // 1.0 ~ f/2.8 (PortraitAperture).
+    // Returns 0 on failure, else bit flags: 1 = done, 2 = the network made the mask,
+    // 4 = the blur is graded by depth, 8 = no face, the subject was found by distance
+    // (2 | 8 = the network's mask merged with it).
+    external fun nativePortraitBokeh(bitmap: Bitmap, faceBoxes: FloatArray, strength: Float): Int
 
     // QR codes + EAN/UPC barcodes in [bitmap]. Returns interleaved raw bytes
     // {format0, payload0, format1, payload1, ...} or null; [cornersOut] receives 8

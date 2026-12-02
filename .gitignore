@@ -17,3 +17,7 @@
 local.properties
 .artifacts/
 /dist
+# Portrait host harness: build output and local test photos (personal photos stay out of the repo)
+/tools/portrait-harness/build/
+/tools/portrait-harness/out/
+/tools/portrait-harness/photos/

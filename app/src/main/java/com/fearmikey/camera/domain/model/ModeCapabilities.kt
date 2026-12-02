@@ -13,16 +13,25 @@ enum class CapturePipeline(
 ) {
     /** CameraX single or GPU-binned photo. */
     PHOTO(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
-    PORTRAIT(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = true),
+    // Blurred and saved in the background once the frame is captured: no overlay, the shutter stays free.
+    PORTRAIT(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     PANORAMA(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
-    NIGHT(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = true),
+    // Night has its own viewfinder UI instead of the overlay (see [showsHoldStillUi]).
+    NIGHT(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = false),
     LONG_EXPOSURE(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = true),
     HDR(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = true),
     /** Camera2 still with an optional DNG (RAW + JPEG). */
     RAW_STILL(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
     VIDEO(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     SLOW_MO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
-    TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
+    TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false);
+
+    /**
+     * The capture keeps the viewfinder visible with a "Hold still" pill, a countdown dial and
+     * a stop shutter that finishes it early (CaptureEngine.finishCaptureEarly), as on Pixel's
+     * Night Sight. The engine reports its stages (CaptureEngine.setOnCaptureStageListener).
+     */
+    val showsHoldStillUi: Boolean get() = this == NIGHT
 }
 
 /**

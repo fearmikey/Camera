@@ -5,6 +5,7 @@ import androidx.camera.view.TransformExperimental
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -41,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -48,6 +50,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -66,9 +70,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Portrait mode viewfinder overlay: brackets around the faces that will be kept sharp
- * (mapped from the analysis frame onto [previewView] with CameraX's CoordinateTransform)
- * and a framing hint. Must be laid out with the same bounds as [previewView].
+ * Portrait mode viewfinder overlay: a live preview of the background blur (the analyzer's
+ * low-resolution blurred background, drawn over the sharp camera preview wherever it is not a
+ * person; it fades out while the picture moves, because it is always a moment behind, and
+ * back in once things are still), brackets around the faces that will be kept sharp, and a
+ * framing hint. Everything
+ * is mapped from the analysis frame onto [previewView] with CameraX's CoordinateTransform.
+ * Must be laid out with the same bounds as [previewView].
  */
 @androidx.annotation.OptIn(TransformExperimental::class)
 @Composable
@@ -94,6 +102,30 @@ fun PortraitFaceOverlay(
         }
     }
 
+    // Blur overlay bitmap -> view pixels (it covers the whole analysis frame).
+    val blur = frame.backgroundBlur
+    val blurMatrix = remember(frame, previewView, viewSize) {
+        val bitmap = frame.backgroundBlur ?: return@remember null
+        val transform = cache.get(frame.transform, previewView, viewSize) ?: return@remember null
+        android.graphics.Matrix().also { m ->
+            transform.transform(m)
+            m.preScale(frame.frameWidth / bitmap.width.toFloat(), frame.frameHeight / bitmap.height.toFloat())
+        }
+    }
+    val blurPaint = remember { android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG) }
+    // Out quickly (the overlay is in the wrong place by now); back in as a gentle ease once
+    // the picture has settled, so it does not pop in. The owner tried a faster fade (300 ms,
+    // easing out only) and preferred this one.
+    val blurAlpha by animateFloatAsState(
+        targetValue = if (frame.blurVisible) 1f else 0f,
+        animationSpec = if (frame.blurVisible) {
+            tween(durationMillis = 400, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 150)
+        },
+        label = "portraitBlurAlpha"
+    )
+
     // A face is "missing" only after a short grace period, so the hint doesn't flicker.
     val hasFaces = frame.faces.isNotEmpty()
     var noFace by remember { mutableStateOf(false) }
@@ -104,7 +136,12 @@ fun PortraitFaceOverlay(
             noFace = true
         }
     }
-    val tooFar = frame.faces.firstOrNull()?.let { it.width() < MIN_FACE_WIDTH } == true
+    // The head box's short side against the frame's short side, so it reads the same when
+    // the phone (and with it the box in this frame) is turned sideways.
+    val tooFar = frame.faces.firstOrNull()?.let { f ->
+        minOf(f.width() * frame.frameWidth, f.height() * frame.frameHeight) <
+            MIN_FACE_WIDTH * minOf(frame.frameWidth, frame.frameHeight)
+    } == true
     val hint = when {
         noFace -> "No face found · blur centers on the subject"
         tooFar -> "Move closer for a stronger effect"
@@ -112,6 +149,15 @@ fun PortraitFaceOverlay(
     }
 
     Box(modifier.onSizeChanged { viewSize = it }) {
+        if (blur != null && blurMatrix != null) {
+            // The analysis frame can be taller than the viewfinder (16:9, full screen): clip.
+            Canvas(Modifier.fillMaxSize().clipToBounds()) {
+                val alpha = (blurAlpha * 255f).toInt().coerceIn(0, 255)
+                if (alpha == 0) return@Canvas
+                blurPaint.alpha = alpha
+                drawIntoCanvas { it.nativeCanvas.drawBitmap(blur, blurMatrix, blurPaint) }
+            }
+        }
         PortraitFaceGuide(faces = targets, hint = hint, modifier = Modifier.fillMaxSize())
     }
 }

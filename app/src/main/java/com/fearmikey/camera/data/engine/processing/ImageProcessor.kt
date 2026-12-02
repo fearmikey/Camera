@@ -2,22 +2,48 @@ package com.fearmikey.camera.data.engine.processing
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.RectF
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.io.InputStreamReader
+import java.nio.ByteBuffer
+
+/**
+ * An asset's content in native memory (a direct buffer): Portrait's models are too large to pass
+ * through the Java heap. Needs the asset stored uncompressed (androidResources.noCompress).
+ */
+private fun readAssetDirect(context: Context, path: String): ByteBuffer =
+    context.assets.openFd(path).use { fd ->
+        val buffer = ByteBuffer.allocateDirect(fd.length.toInt())
+        fd.createInputStream().use { input ->
+            val chunk = ByteArray(1 shl 16)
+            while (buffer.hasRemaining()) {
+                val n = input.read(chunk, 0, minOf(chunk.size, buffer.remaining()))
+                if (n < 0) break
+                buffer.put(chunk, 0, n)
+            }
+        }
+        if (buffer.hasRemaining()) throw IOException("Asset $path is truncated")
+        buffer
+    }
 
 /**
  * Facade over the image processing pipelines:
  *  - GPU pixel binning (GLSL, [GpuImageProcessor])
  *  - Night mode stacking ([NightStacker], OpenCV)
  *  - HDR exposure fusion (OpenCV Mertens)
- *  - Portrait background blur ([PortraitSegmenter], OpenCV GrabCut + lens bokeh)
+ *  - Portrait background blur ([PortraitSegmenter]: OpenCV DNN person segmentation or GrabCut,
+ *    lens bokeh graded by an OpenCV DNN depth estimate)
  */
 class ImageProcessor(
     private val context: Context,
-    private val portraitSegmenter: PortraitSegmenter = PortraitSegmenter(),
+    private val portraitSegmenter: PortraitSegmenter = PortraitSegmenter(
+        loadModel = { readAssetDirect(context, PortraitSegmenter.MODEL_ASSET) },
+        loadDepthModel = { readAssetDirect(context, PortraitSegmenter.DEPTH_MODEL_ASSET) },
+    ),
     private val gpuProcessor: GpuImageProcessor = GpuImageProcessor()
 ) {
 
@@ -66,12 +92,22 @@ class ImageProcessor(
         return out
     }
 
+    /** Loads Portrait's segmentation model if it isn't yet (off the main thread). */
+    fun preparePortrait() = portraitSegmenter.prepare()
+
+    /** Likewise for Portrait's depth model (the live blur's grading; shots load it themselves). */
+    fun preparePortraitDepth() = portraitSegmenter.prepareDepth()
+
+    /** Head boxes (normalized, largest first) of the people Portrait keeps sharp in [bitmap]. */
+    fun findPortraitFaces(bitmap: Bitmap): List<RectF> = portraitSegmenter.findFaces(bitmap)
+
     /**
-     * Applies portrait background blur at [strength] (1.0 ~ f/2.8, see PortraitAperture).
-     * Returns the processed bitmap, which may be [baseBitmap] itself (modified in place).
+     * Applies portrait background blur around [faces] (from [findPortraitFaces]) at [strength]
+     * (1.0 ~ f/2.8, see PortraitAperture). The result's bitmap may be [baseBitmap] itself
+     * (modified in place).
      */
-    fun processPortrait(baseBitmap: Bitmap, strength: Float = 1f): Bitmap =
-        portraitSegmenter.applyBokeh(baseBitmap, strength)
+    fun processPortrait(baseBitmap: Bitmap, faces: List<RectF>, strength: Float = 1f): PortraitSegmenter.Result =
+        portraitSegmenter.applyBokeh(baseBitmap, faces, strength)
 
     private companion object {
         const val TAG = "ImageProcessor"

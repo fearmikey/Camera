@@ -1,0 +1,17 @@
+package com.fearmikey.camera.domain.model
+
+/** What a running multi-frame capture is doing (CaptureEngine.setOnCaptureStageListener). */
+enum class CapturePhase {
+    /** The camera is opening and metering; the burst is not planned yet. */
+    METERING,
+    /** Frames are being exposed: keep the phone still. The capture can be finished early. */
+    EXPOSING,
+    /** All frames are in; they are being merged and saved. */
+    PROCESSING,
+}
+
+/**
+ * @param remainingMs [CapturePhase.EXPOSING] only: estimated time until the last frame, from
+ * the moment of this report (re-estimated as frames arrive).
+ */
+data class CaptureStage(val phase: CapturePhase, val remainingMs: Long = 0L)

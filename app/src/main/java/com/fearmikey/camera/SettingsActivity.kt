@@ -267,6 +267,7 @@ fun SettingsList(
             }
         }
 
+        item { SupportCard(onClick = { actions.onOpenUrl(AppLinks.DONATE) }) }
         item { AppInfoCard(versionName) }
         item {
             SettingsGroup("About") {
@@ -277,7 +278,6 @@ fun SettingsList(
                 SettingsItem(Icons.Outlined.Description, "Open-source licenses", "OpenCV, AndroidX and Kotlin (Apache-2.0)", onClick = { dialog = SettingsDialog.OPEN_SOURCE_LICENSES })
             }
         }
-        item { SupportCard(onClick = { actions.onOpenUrl(AppLinks.DONATE) }) }
     }
 }
 
@@ -420,7 +420,7 @@ private fun AppInfoCard(versionName: String) {
     }
 }
 
-/** Highlighted Buy Me a Coffee link at the end of the list. */
+/** Highlighted Buy Me a Coffee link, shown above the About section. */
 @Composable
 private fun SupportCard(onClick: () -> Unit) {
     Column(modifier = Modifier.fillMaxWidth()) {

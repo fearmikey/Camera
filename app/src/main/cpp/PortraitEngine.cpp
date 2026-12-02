@@ -27,6 +27,80 @@ constexpr double kFitFloor = 1e-3;            // R^2 of the color model -> 1 in 
 constexpr double kFitLow = 0.35;              // R^2 below: keep the mask; above kFitHigh: trust color
 constexpr double kFitHigh = 0.75;
 constexpr int kNoiseTile = 512;
+constexpr double kHoleFrac = 0.004;      // GrabCut: enclosed holes below this share of the frame are subject
+// Segmentation network (subjectProb): its holes are real (background seen through a bent
+// arm), so only small ones are filled, including those open to the bottom edge (it misses
+// bits of clothing right where the body leaves the frame, a white label say); a second blob
+// counts as another person from a fifth of the main one's size; and without a face to
+// confirm it, a "person" must fill some of the frame.
+constexpr double kNetHoleFrac = 0.001;
+constexpr double kNetKeepArea = 0.2;
+constexpr double kNetMinArea = 0.03;
+constexpr double kNetFaceCover = 0.5;    // share of the main face the network must have marked
+// Depth-graded blur (disparity): the disc radius grows with a background pixel's distance
+// from the subject, from kDepthMinBlur of the full radius at the subject's own distance to
+// all of it at the far end, in kBlurLevels blurred copies blended per pixel. The floor is
+// there because the estimated depth is sometimes wrong: with none, background the network
+// takes for near (shelf items beside a shoulder) stays sharp as an island in the blur.
+constexpr int kBlurLevels = 4;
+constexpr double kDepthMinBlur = 0.35;
+constexpr double kDepthFarPercentile = 0.02;  // background disparity that counts as "farthest"
+constexpr double kDepthMinSpread = 0.1;       // subject-to-far range / full disparity range, at least
+constexpr double kDepthBandFrac = 0.03;       // band beside the subject whose depth is taken from beyond it
+// Subject by distance (subjectByDepth): with no face in the picture the segmentation network
+// has nothing to confirm it, and it is a people-only network: on a rooster it marks a wing and
+// a strip of ground with the confidence it has for a person. The subject is then whatever is
+// at the distance in focus, as for a lens: the distance most of the middle of the frame is at
+// (weighted by a Gaussian of kFocusCenterSigma of each side; the far end of the depth range
+// counts kFocusNearBias as much as the near end), sharp within kFocusCore of the distance
+// range around it and fading out to kFocusEdge. The network's mask is not thrown away
+// untested: a dog's head or a person seen from behind it marks well. Its median distance
+// is tried as the focus, and when the depth of field there covers much the same area
+// (kNetDepthAgreement, intersection over union) the two are merged (mergeGuess).
+constexpr double kFocusCenterSigma = 0.18;
+constexpr double kFocusNearBias = 0.5;
+constexpr double kFocusJump = 6.0;        // distance changing faster than this (ranges per long side) is a jump, not a slope
+constexpr double kFocusMinPiece = 0.002;  // cut-off pieces of the network's part under this share of the frame are dropped
+constexpr double kFocusNearPiece = 0.35;
+constexpr double kFocusFarPiece = 0.85;
+constexpr double kFocusColorMatch = 0.4;
+constexpr double kFocusBayFrac = 0.08;    // bays in the merged outline up to this wide (of the long side) are filled
+constexpr double kFocusEaseFrac = 0.03;   // the network's part eases into the depth's fade over this share of the long side
+constexpr double kFocusCore = 0.10;
+constexpr double kFocusEdge = 0.25;
+constexpr double kFocusKeepArea = 0.02;   // in-focus islands under this share of the largest are dropped
+constexpr double kFocusBandFrac = 0.02;   // the fade starts this far (of the long side) outside the core
+constexpr double kFocusMinBlur = 0.15;    // share of the radius right outside the depth of field
+constexpr double kNetDepthAgreement = 0.5;
+// Live preview overlay: person probability mapped to subject 0..1 across this range.
+constexpr double kPreviewLow = 0.35;
+constexpr double kPreviewHigh = 0.65;
+// The preview's blur relative to the photo's. Faint on purpose (the owner's call, after
+// Google's camera): the viewfinder only hints at the effect, and a faint blur that is a moment
+// late or a little off the outline is far less noticeable than a strong one. A blur this
+// faint needs an overlay with enough pixels (the analyzer makes it 512 px): at 256 px its
+// own pixels showed as stair-stepped edges, since nothing blurred them away any more.
+constexpr double kPreviewStrength = 0.3;
+// The overlay's opacity is worked out at this size (long side) and enlarged.
+constexpr int kPreviewMaskSide = 256;
+// The overlay is drawn over a camera preview that is always a little newer than the frame it
+// was made from, so a hard edge shows every bit of that delay as a cut-out beside a moving
+// head. Its opacity therefore ramps up over a feather: the background share is smoothed with
+// a Gaussian of this spread (relative to the frame's long side) and kPreviewFeatherLow..High
+// of the result becomes opacity 0..1, which puts most of the ramp outside the subject.
+constexpr double kPreviewFeatherFrac = 0.025;
+constexpr double kPreviewFeatherLow = 0.3;
+constexpr double kPreviewFeatherHigh = 0.95;
+// Live preview grading (previewFarness): worked out at kPreviewFarnessWork px (long side),
+// kept at kPreviewFarnessSide px (it is smooth), and applied by mixing two Gaussians, at
+// kDepthMinBlur and at all of the preview's spread.
+constexpr int kPreviewFarnessWork = 256;
+constexpr int kPreviewFarnessSide = 64;
+// frameMotion: a cell of the thumbnail needs this much mean gradient (gray levels per pixel)
+// to say anything, and a mean frame difference above this many times the mean gradient
+// counts as a jump of about that many pixels.
+constexpr double kMotionMinContrast = 1.0;
+constexpr double kMotionJump = 0.6;
 
 cv::Size fitLongSide(cv::Size s, int side) {
     const int longSide = std::max(s.width, s.height);
@@ -319,8 +393,9 @@ cv::Mat segmentSubject(const cv::Mat& rgb, const std::vector<cv::Rect>& faces) {
     return (gc == cv::GC_FGD) | (gc == cv::GC_PR_FGD);
 }
 
-// Keeps the components that overlap a seed rectangle (or the largest one).
-void keepSubjectComponents(cv::Mat& mask, const std::vector<cv::Rect>& seeds) {
+// Keeps the components that overlap a seed rectangle (or, when none does, the largest one),
+// and any component of at least keepRelArea times the largest one's area (0 = none).
+void keepSubjectComponents(cv::Mat& mask, const std::vector<cv::Rect>& seeds, double keepRelArea) {
     cv::Mat labels, stats, centroids;
     const int n = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
     if (n <= 1) return;
@@ -338,12 +413,16 @@ void keepSubjectComponents(cv::Mat& mask, const std::vector<cv::Rect>& seeds) {
             }
         }
     }
-    if (!any) {
-        int best = 1;
-        for (int i = 2; i < n; ++i) {
-            if (stats.at<int>(i, cv::CC_STAT_AREA) > stats.at<int>(best, cv::CC_STAT_AREA)) best = i;
+    int best = 1;
+    for (int i = 2; i < n; ++i) {
+        if (stats.at<int>(i, cv::CC_STAT_AREA) > stats.at<int>(best, cv::CC_STAT_AREA)) best = i;
+    }
+    if (!any) keep[static_cast<size_t>(best)] = 1;
+    if (keepRelArea > 0) {
+        const double minArea = keepRelArea * stats.at<int>(best, cv::CC_STAT_AREA);
+        for (int i = 1; i < n; ++i) {
+            if (stats.at<int>(i, cv::CC_STAT_AREA) >= minArea) keep[static_cast<size_t>(i)] = 1;
         }
-        keep[static_cast<size_t>(best)] = 1;
     }
     for (int r = 0; r < mask.rows; ++r) {
         const int* l = labels.ptr<int>(r);
@@ -353,7 +432,8 @@ void keepSubjectComponents(cv::Mat& mask, const std::vector<cv::Rect>& seeds) {
 }
 
 // Fills enclosed background specks (e.g. GrabCut holes in clothing) smaller than maxArea.
-void fillSmallHoles(cv::Mat& mask, double maxArea) {
+// atBottom: holes open to the bottom edge of the frame count as enclosed too.
+void fillSmallHoles(cv::Mat& mask, double maxArea, bool atBottom) {
     cv::Mat holes = mask == 0;
     cv::Mat labels, stats, centroids;
     const int n = cv::connectedComponentsWithStats(holes, labels, stats, centroids, 4, CV_32S);
@@ -363,7 +443,7 @@ void fillSmallHoles(cv::Mat& mask, double maxArea) {
         const int y = stats.at<int>(i, cv::CC_STAT_TOP);
         const int cw = stats.at<int>(i, cv::CC_STAT_WIDTH);
         const int ch = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        const bool touchesBorder = x == 0 || y == 0 || x + cw == mask.cols || y + ch == mask.rows;
+        const bool touchesBorder = x == 0 || y == 0 || x + cw == mask.cols || (!atBottom && y + ch == mask.rows);
         if (!touchesBorder && stats.at<int>(i, cv::CC_STAT_AREA) < maxArea) fill[static_cast<size_t>(i)] = 1;
     }
     for (int r = 0; r < mask.rows; ++r) {
@@ -375,18 +455,38 @@ void fillSmallHoles(cv::Mat& mask, double maxArea) {
     }
 }
 
-void cleanMask(cv::Mat& fg, const std::vector<cv::Rect>& seeds) {
+void cleanMask(cv::Mat& fg, const std::vector<cv::Rect>& seeds, double holeFrac, bool holesAtBottom,
+               double keepRelArea) {
     const int w = fg.cols;
     const int open = std::max(3, (w / 128) | 1);
     const int close = std::max(5, (w / 72) | 1);
     cv::morphologyEx(fg, fg, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(open, open)));
     cv::morphologyEx(fg, fg, cv::MORPH_CLOSE, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(close, close)));
-    keepSubjectComponents(fg, seeds);
-    fillSmallHoles(fg, 0.004 * fg.total());
-    // Smooth GrabCut's pixel staircase and nicks so the outline (and the blur edge
-    // that follows it) is even along the head and shoulders.
+    keepSubjectComponents(fg, seeds, keepRelArea);
+    fillSmallHoles(fg, holeFrac * fg.total(), holesAtBottom);
+    // Smooth GrabCut's pixel staircase and nicks (or the network's coarse outline) so the
+    // outline, and the blur edge that follows it, is even along the head and shoulders.
     cv::GaussianBlur(fg, fg, cv::Size(0, 0), std::max(1.0, w / 400.0));
     cv::threshold(fg, fg, 127, 255, cv::THRESH_BINARY);
+}
+
+// Subject mask (0/255, segmentation resolution) from the segmentation network's person
+// probability, or empty when it found no convincing person and GrabCut should decide: with
+// faces, the main one must be marked (a face on a poster, or a person it missed); without,
+// the person must fill some of the frame. Blobs away from every face are kept only when
+// large (another person whose face was not detected), which drops stray false positives.
+cv::Mat networkMask(const cv::Mat& prob, cv::Size segSize, const std::vector<cv::Rect>& faces) {
+    cv::Mat p;
+    cv::resize(prob, p, segSize, 0, 0, cv::INTER_CUBIC);
+    cv::Mat fg = p > 0.5;
+    cleanMask(fg, faces, kNetHoleFrac, true, kNetKeepArea);
+    if (faces.empty()) {
+        if (cv::countNonZero(fg) < kNetMinArea * fg.total()) return {};
+    } else {
+        const cv::Rect inner = innerFace(faces[0]) & cv::Rect(0, 0, segSize.width, segSize.height);
+        if (inner.area() == 0 || cv::countNonZero(fg(inner)) < kNetFaceCover * inner.area()) return {};
+    }
+    return fg;
 }
 
 // ---------------------------------------------------------------------------
@@ -508,10 +608,12 @@ cv::Mat discKernel(float radius) {
     return k;
 }
 
-// Normalized-convolution disc blur of the background in linear light. Highlights get
-// extra energy so they bloom into bright discs; subject pixels carry no weight, so
-// their colors never bleed into the bokeh.
-cv::Mat lensBlur(const cv::Mat& rgba, cv::Size size, const cv::Mat& alpha8, float radius) {
+// Normalized-convolution disc blur of the background in linear light, in two steps so
+// several radii can share the preparation. Highlights get extra energy so they bloom into
+// bright discs; subject pixels carry no weight, so their colors never bleed into the bokeh.
+
+// What gets blurred (CV_32FC4): energy-weighted linear RGB and the background weight.
+cv::Mat lensStack(const cv::Mat& rgba, cv::Size size, const cv::Mat& alpha8) {
     const cv::Mat rgb = resizedRgb(rgba, size);
     cv::Mat toLinear(1, 256, CV_32F);
     for (int i = 0; i < 256; ++i) toLinear.at<float>(i) = std::pow(i / 255.f, kGamma);
@@ -534,8 +636,14 @@ cv::Mat lensBlur(const cv::Mat& rgba, cv::Size size, const cv::Mat& alpha8, floa
     const cv::Mat energy = boost.mul(bgW);
 
     cv::Mat planes[] = {c[0].mul(energy), c[1].mul(energy), c[2].mul(energy), bgW};
-    cv::Mat stack, blurred;
+    cv::Mat stack;
     cv::merge(planes, 4, stack);
+    return stack;
+}
+
+// The background as an aperture of that disc radius renders it (CV_8UC3, sRGB).
+cv::Mat lensBlur(const cv::Mat& stack, float radius) {
+    cv::Mat blurred;
     cv::filter2D(stack, blurred, -1, discKernel(radius), cv::Point(-1, -1), 0, cv::BORDER_REFLECT);
 
     std::vector<cv::Mat> b;
@@ -549,6 +657,411 @@ cv::Mat lensBlur(const cv::Mat& rgba, cv::Size size, const cv::Mat& alpha8, floa
     cv::Mat out8;
     out3.convertTo(out8, CV_8UC3, 255.0);
     return out8;
+}
+
+// ---------------------------------------------------------------------------
+// Depth grading
+// ---------------------------------------------------------------------------
+
+float percentileOf(std::vector<float>& v, double p) {
+    const size_t k = std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1)));
+    std::nth_element(v.begin(), v.begin() + static_cast<long>(k), v.end());
+    return v[k];
+}
+
+// This photo's depth scale: the subject's disparity, the disparity difference that counts as
+// "far" (full blur), and the share of it within which the subject's matte already covers the
+// blur (the depth of field of a subject found by distance; 0 for a segmented one).
+struct DepthScale {
+    float subject = 0.f;
+    float range = 0.f;
+    float inFocus = 0.f;
+};
+
+// How far each pixel is from the subject's distance, 0 (same distance) .. 1 (the far end of
+// the background or beyond; things much nearer than the subject also reach 1), CV_32F at
+// `size`. Disparity is only relative, so the scale is this photo's own: the subject's median
+// against the background's far percentile. Empty when that range is too small to grade by
+// (no usable depth: the caller blurs uniformly).
+//
+// The network's depth edge is soft and a little off the real outline, so background right
+// beside the subject reads as near and would stay sharp as a halo around it. Within a band
+// beside the subject the depth is therefore extrapolated from the background beyond the band;
+// what really is at the subject's distance there (a chair back, the floor at the feet) keeps
+// its depth, because the background just beyond is near as well.
+//
+// wholeSubject: also replace the depth everywhere under the subject by that of the background
+// around it, in ever wider neighborhoods, so the map describes the scene behind the people
+// only. The live preview needs that: it keeps one map while the people move, and their own
+// (near) depth left in it would stay behind as a patch of weaker blur.
+//
+// scale: the subject was found by distance (subjectByDepth) and this is its scale; the
+// farness then starts at the edge of its depth of field instead of at its distance.
+cv::Mat backgroundFarness(const cv::Mat& disparity, const cv::Mat& alpha8, cv::Size size, bool wholeSubject = false,
+                          const DepthScale* scale = nullptr) {
+    cv::Mat d, a;
+    cv::resize(disparity, d, size, 0, 0, cv::INTER_LINEAR);
+    cv::resize(alpha8, a, size, 0, 0, cv::INTER_LINEAR);
+    const cv::Mat background = a < 25;
+
+    float dSubject, range, inFocus = 0.f;
+    if (scale) {
+        dSubject = scale->subject;
+        range = scale->range;
+        inFocus = scale->inFocus;
+        if (range <= 0) return {};
+    } else {
+        std::vector<float> subj, back;
+        for (int r = 0; r < size.height; r += 3) {
+            const float* dr = d.ptr<float>(r);
+            const uint8_t* ar = a.ptr<uint8_t>(r);
+            for (int x = 0; x < size.width; x += 3) {
+                if (ar[x] > 230) subj.push_back(dr[x]);
+                else if (ar[x] < 25) back.push_back(dr[x]);
+            }
+        }
+        if (subj.size() < 50 || back.size() < 50) return {};
+        double lo, hi;
+        cv::minMaxLoc(d, &lo, &hi);
+        dSubject = percentileOf(subj, 0.5);
+        range = dSubject - percentileOf(back, kDepthFarPercentile);
+        if (range <= 0 || range < kDepthMinSpread * (hi - lo)) return {};
+    }
+
+    const int band = std::max(3, cvRound(std::max(size.width, size.height) * kDepthBandFrac));
+    cv::Mat beyond;
+    cv::erode(background, beyond, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(2 * band + 1, 2 * band + 1)));
+    cv::Mat w, num, den;
+    beyond.convertTo(w, CV_32F, 1.0 / 255.0);
+    const cv::Mat known = d.mul(w);
+    cv::GaussianBlur(known, num, cv::Size(0, 0), band);
+    cv::GaussianBlur(w, den, cv::Size(0, 0), band);
+    const cv::Mat fill = num / cv::max(den, 1e-4);
+    fill.copyTo(d, (beyond == 0) & (den > 0.02));
+    if (wholeSubject) {
+        cv::Mat todo = (beyond == 0) & (den <= 0.02);
+        const double limit = 2.0 * std::max(size.width, size.height);
+        for (double s = band * 2.5; s < limit && cv::countNonZero(todo) > 0; s *= 2.5) {
+            cv::GaussianBlur(known, num, cv::Size(0, 0), s);
+            cv::GaussianBlur(w, den, cv::Size(0, 0), s);
+            const cv::Mat wider = num / cv::max(den, 1e-4);
+            const cv::Mat reached = todo & (den > 0.02);
+            wider.copyTo(d, reached);
+            todo.setTo(0, reached);
+        }
+    }
+
+    cv::Mat farness = cv::abs(dSubject - d) * (1.0 / range);
+    if (inFocus > 0) farness = cv::max(farness - inFocus, 0.0) * (1.0 / (1.0 - inFocus));
+    farness = cv::min(farness, 1.0);
+    cv::GaussianBlur(farness, farness, cv::Size(0, 0), std::max(1.0, std::max(size.width, size.height) * 0.01));
+    return farness;
+}
+
+// Keeps the connected parts of a 0/255 mask that share pixels with `seeds` (at least 1% of the
+// part), or the largest part when none does.
+void keepJoined(cv::Mat& mask, const cv::Mat& seeds) {
+    cv::Mat labels, stats, centroids;
+    const int n = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+    if (n <= 2) return;
+    std::vector<int> shared(static_cast<size_t>(n), 0);
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* l = labels.ptr<int>(r);
+        const uint8_t* s = seeds.ptr<uint8_t>(r);
+        for (int c = 0; c < labels.cols; ++c) {
+            if (s[c]) ++shared[static_cast<size_t>(l[c])];
+        }
+    }
+    std::vector<uint8_t> keep(static_cast<size_t>(n), 0);
+    bool any = false;
+    int largest = 1;
+    for (int i = 1; i < n; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (area > stats.at<int>(largest, cv::CC_STAT_AREA)) largest = i;
+        if (shared[static_cast<size_t>(i)] * 100 >= area) {
+            keep[static_cast<size_t>(i)] = 1;
+            any = true;
+        }
+    }
+    if (!any) keep[static_cast<size_t>(largest)] = 1;
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* l = labels.ptr<int>(r);
+        uint8_t* m = mask.ptr<uint8_t>(r);
+        for (int c = 0; c < labels.cols; ++c) m[c] = keep[static_cast<size_t>(l[c])] ? 255 : 0;
+    }
+}
+
+// What is in focus when nobody's face is in the picture: everything near the distance of the
+// thing in the middle of the frame, as a lens would render it.
+struct DepthSubject {
+    cv::Mat mask;     // 0/255 at the segmentation size: inside the depth of field (empty = no usable depth)
+    cv::Mat falloff;  // CV_32F 0..1, same size: 1 in focus, fading to 0 at the mask's edge where the
+                      // distance changes gradually (the ground at the feet), 1 up to the edge where it
+                      // jumps (the outline against something far)
+    cv::Mat jump;     // 0/255, same size: where the distance jumps instead of sloping
+    cv::Mat offset;   // CV_32F, same size: distance from the focus / range, the least within a small
+                      // neighborhood (so it is only large where everything around is far too)
+    DepthScale scale;
+};
+
+// guess: optional 0/255 mask (any size) of what the segmentation network takes for the
+// subject; the focus is then its median distance instead of the middle of the frame's.
+DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv::Mat* guess = nullptr) {
+    DepthSubject out;
+    const int w = disparity.cols, h = disparity.rows;
+    if (w < 8 || h < 8) return out;
+
+    std::vector<float> all(disparity.begin<float>(), disparity.end<float>());
+    const float far = percentileOf(all, kDepthFarPercentile);
+    const float near = percentileOf(all, 1.0 - kDepthFarPercentile);
+    if (near - far <= 0) return out;
+
+    float focus;
+    if (guess) {
+        cv::Mat g;
+        cv::resize(*guess, g, disparity.size(), 0, 0, cv::INTER_NEAREST);
+        std::vector<float> inside;
+        for (int y = 0; y < h; ++y) {
+            const float* dr = disparity.ptr<float>(y);
+            const uint8_t* gr = g.ptr<uint8_t>(y);
+            for (int x = 0; x < w; ++x) {
+                if (gr[x]) inside.push_back(dr[x]);
+            }
+        }
+        if (inside.size() < 50) return out;
+        focus = percentileOf(inside, 0.5);
+    } else {
+        // The distance most of the middle of the frame is at: a thing facing the camera fills
+        // one stretch of the depth histogram, the ground and walls running away from it spread
+        // thin. Near stretches count for more: the subject stands in front of the rest.
+        constexpr int kBins = 32;
+        double hist[kBins] = {};
+        const double scale = kBins / static_cast<double>(near - far);
+        for (int y = 0; y < h; ++y) {
+            const float* dr = disparity.ptr<float>(y);
+            const double v = ((y + 0.5) / h - 0.5) / kFocusCenterSigma;
+            for (int x = 0; x < w; ++x) {
+                const double u = ((x + 0.5) / w - 0.5) / kFocusCenterSigma;
+                const int bin = std::clamp(static_cast<int>((dr[x] - far) * scale), 0, kBins - 1);
+                hist[bin] += std::exp(-0.5 * (u * u + v * v));
+            }
+        }
+        int best = 0;
+        double bestScore = -1;
+        for (int b = 0; b < kBins; ++b) {
+            const double smooth = hist[std::max(b - 1, 0)] + 2 * hist[b] + hist[std::min(b + 1, kBins - 1)];
+            const double score = smooth * (kFocusNearBias + (1.0 - kFocusNearBias) * (b + 0.5) / kBins);
+            if (score > bestScore) {
+                bestScore = score;
+                best = b;
+            }
+        }
+        focus = far + static_cast<float>((best + 0.5) / scale);
+    }
+    // Normally the range runs from the subject to the far end; when the thing in focus is
+    // itself far (something nearer stands at the side), a share of the whole range.
+    const float range = std::max(focus - far, 0.25f * (near - far));
+    out.scale = {focus, range, static_cast<float>(kFocusEdge)};
+
+    cv::Mat d;
+    cv::resize(disparity, d, segSize, 0, 0, cv::INTER_CUBIC);
+    cv::Mat offset = cv::abs(d - focus) * (1.0 / range);
+    cv::Mat mask = offset < kFocusEdge;
+    cleanMask(mask, {}, kNetHoleFrac, false, kFocusKeepArea);
+    // Only what is joined to the subject (the ground it stands on) stays sharp with it. Other
+    // things the depth puts at its distance (a strip of ceiling, a lamp: often wrongly) get the
+    // light blur of that distance instead of standing out as sharp islands.
+    cv::Mat seeds;
+    if (guess) {
+        cv::resize(*guess, seeds, segSize, 0, 0, cv::INTER_NEAREST);
+    } else {
+        seeds = cv::Mat(segSize, CV_8UC1, cv::Scalar(0));
+        seeds(cv::Rect(segSize.width * 2 / 5, segSize.height * 2 / 5, segSize.width / 5, segSize.height / 5)).setTo(255);
+    }
+    keepJoined(mask, seeds);
+    if (cv::countNonZero(mask) == 0) return out;
+
+    // Where the distance jumps (an outline against something behind it) rather than slopes
+    // (along a snout, over the ground): the gradient in ranges per long side.
+    cv::Mat gx, gy, slope;
+    cv::Sobel(d, gx, CV_32F, 1, 0, 3, 1.0 / 8.0);
+    cv::Sobel(d, gy, CV_32F, 0, 1, 3, 1.0 / 8.0);
+    cv::magnitude(gx, gy, slope);
+    out.jump = slope > kFocusJump * range / std::max(segSize.width, segSize.height);
+    cv::dilate(out.jump, out.jump, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)));
+
+    // The network's depth edge is soft: just inside an outline against something far the
+    // offset already climbs. Each pixel therefore takes the best-focused offset in a small
+    // neighborhood, which keeps the fade for gradual changes of distance (moved outward a
+    // little) and removes it at jumps.
+    const int band = std::max(2, cvRound(std::max(segSize.width, segSize.height) * kFocusBandFrac));
+    cv::erode(offset, offset, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * band + 1, 2 * band + 1)));
+    cv::Mat t = cv::min(cv::max((offset - kFocusCore) * (1.0 / (kFocusEdge - kFocusCore)), 0.0), 1.0);
+    out.falloff = 1.0 - t.mul(t).mul(3.0 - 2.0 * t);
+    out.offset = offset;
+    out.mask = mask;
+    return out;
+}
+
+// The network's guess and the depth of field as one subject. The network's part counts where
+// it belongs to the same thing as what is in focus: reachable from there without crossing a
+// jump in distance. That keeps the ears of a head whose snout is in focus (the distance
+// slopes up to them) and drops the door the network joined to an ear (the distance jumps at
+// the ear's outline). Bays and holes in the joint outline are tested the same way: the
+// inside of an ear the network left out is filled, the wall seen between two ears is not.
+// A piece of the network's part cut off by a jump (an ear standing behind the forehead, or
+// that door) is judged as a whole: kept when near (mean offset up to kFocusNearPiece of the
+// range), dropped when far (from kFocusFarPiece), and in between kept when its colors are
+// the confirmed subject's (kFocusColorMatch, Bhattacharyya coefficient of coarse RGB
+// histograms): the depth alone cannot tell such an ear from such a door.
+// Everything in the depth of field is part of the subject anyway. Updates the depth subject's
+// mask and falloff in place; the falloff is 1 over the network's part and eases down to the
+// depth's own beside it, so a body the network cut through fades instead of ending at that cut.
+void mergeGuess(DepthSubject& focus, const cv::Mat& network, const cv::Mat& rgb) {
+    const int side = std::max(network.cols, network.rows);
+    const int bay = std::max(5, cvRound(side * kFocusBayFrac) | 1);
+    cv::Mat candidates;
+    cv::morphologyEx(network | focus.mask, candidates, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(bay, bay)));
+    // What is clearly far is never part of the subject, however it is connected (the jumps
+    // found are not a closed line everywhere).
+    candidates.setTo(0, focus.offset >= kFocusFarPiece);
+
+    const cv::Mat reachable = candidates & ~focus.jump;
+    const cv::Mat seeds = network & focus.mask;
+    cv::Mat labels;
+    const int n = cv::connectedComponents(reachable, labels, 8, CV_32S);
+    std::vector<uint8_t> keep(static_cast<size_t>(n), 0);
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* l = labels.ptr<int>(r);
+        const uint8_t* s = seeds.ptr<uint8_t>(r);
+        for (int c = 0; c < labels.cols; ++c) {
+            if (s[c]) keep[static_cast<size_t>(l[c])] = 1;
+        }
+    }
+    keep[0] = 0;
+
+    // The cut-off pieces: size and mean offset of the network's pixels in each, then the
+    // colors of those neither clearly near nor clearly far against the confirmed subject's.
+    constexpr int kLevels = 6, kColors = kLevels * kLevels * kLevels;
+    const auto colorBin = [](const cv::Vec3b& px) {
+        return (px[0] * kLevels / 256) * kLevels * kLevels + (px[1] * kLevels / 256) * kLevels + px[2] * kLevels / 256;
+    };
+    std::vector<double> count(static_cast<size_t>(n), 0.0), offsetSum(static_cast<size_t>(n), 0.0);
+    std::vector<double> subjectColors(kColors, 0.0);
+    double subjectCount = 0;
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* l = labels.ptr<int>(r);
+        const uint8_t* net = network.ptr<uint8_t>(r);
+        const float* off = focus.offset.ptr<float>(r);
+        const auto* px = rgb.ptr<cv::Vec3b>(r);
+        for (int c = 0; c < labels.cols; ++c) {
+            if (!net[c] || l[c] == 0) continue;
+            const auto i = static_cast<size_t>(l[c]);
+            if (keep[i]) {
+                subjectColors[static_cast<size_t>(colorBin(px[c]))] += 1;
+                subjectCount += 1;
+            } else {
+                count[i] += 1;
+                offsetSum[i] += off[c];
+            }
+        }
+    }
+    const double minPiece = kFocusMinPiece * labels.total();
+    std::vector<int> slot(static_cast<size_t>(n), -1);
+    int undecided = 0;
+    for (int i = 1; i < n; ++i) {
+        const auto k = static_cast<size_t>(i);
+        if (keep[k] || count[k] < minPiece) continue;
+        const double mean = offsetSum[k] / count[k];
+        if (mean <= kFocusNearPiece) keep[k] = 2;
+        else if (mean < kFocusFarPiece && subjectCount > 0) slot[k] = undecided++;
+    }
+    if (undecided > 0) {
+        std::vector<double> colors(static_cast<size_t>(undecided) * kColors, 0.0);
+        for (int r = 0; r < labels.rows; ++r) {
+            const int* l = labels.ptr<int>(r);
+            const uint8_t* net = network.ptr<uint8_t>(r);
+            const auto* px = rgb.ptr<cv::Vec3b>(r);
+            for (int c = 0; c < labels.cols; ++c) {
+                const int s = slot[static_cast<size_t>(l[c])];
+                if (s >= 0 && net[c]) colors[static_cast<size_t>(s) * kColors + static_cast<size_t>(colorBin(px[c]))] += 1;
+            }
+        }
+        for (int i = 1; i < n; ++i) {
+            const auto k = static_cast<size_t>(i);
+            if (slot[k] < 0) continue;
+            double match = 0;
+            for (int b = 0; b < kColors; ++b) {
+                match += std::sqrt(colors[static_cast<size_t>(slot[k]) * kColors + static_cast<size_t>(b)] / count[k] *
+                                   subjectColors[static_cast<size_t>(b)] / subjectCount);
+            }
+            if (match >= kFocusColorMatch) keep[k] = 2;
+        }
+    }
+
+    cv::Mat guess(labels.size(), CV_8UC1);
+    for (int r = 0; r < labels.rows; ++r) {
+        const int* l = labels.ptr<int>(r);
+        const uint8_t* net = network.ptr<uint8_t>(r);
+        uint8_t* g = guess.ptr<uint8_t>(r);
+        for (int c = 0; c < labels.cols; ++c) {
+            // A cut-off piece brings only what the network marked, no filled bays.
+            const uint8_t k = keep[static_cast<size_t>(l[c])];
+            g[c] = (k == 1 || (k == 2 && net[c])) ? 255 : 0;
+        }
+    }
+    // The jump itself is a few pixels wide; its near side belongs to the subject, and the
+    // seam it leaves between two kept pieces is closed.
+    const int rim = std::max(3, (side / 80) | 1);
+    const cv::Mat rimKernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(rim, rim));
+    cv::dilate(guess, guess, rimKernel);
+    cv::morphologyEx(guess, guess, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * rim + 1, 2 * rim + 1)));
+    guess &= candidates;
+    const int open = std::max(3, (side / 100) | 1);
+    cv::morphologyEx(guess, guess, cv::MORPH_OPEN, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(open, open)));
+    focus.mask |= guess;
+
+    const double ease = std::max(2.0, side * kFocusEaseFrac);
+    const int grow = 2 * cvRound(2.0 * ease) + 1;
+    cv::Mat wide, soft;
+    cv::dilate(guess, wide, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(grow, grow)));
+    wide.convertTo(soft, CV_32F, 1.0 / 255.0);
+    cv::GaussianBlur(soft, soft, cv::Size(0, 0), ease);
+    focus.falloff = cv::max(focus.falloff, soft);
+}
+
+// Intersection over union of two 0/255 masks of the same size.
+double maskAgreement(const cv::Mat& a, const cv::Mat& b) {
+    const int both = cv::countNonZero(a & b);
+    const int either = cv::countNonZero(a | b);
+    return either > 0 ? static_cast<double>(both) / either : 0.0;
+}
+
+// The background blurred by distance: kBlurLevels disc blurs from minShare of maxRadius
+// (farness 0) to all of it (farness 1), blended per pixel by farness (CV_32F at the stack's
+// size).
+cv::Mat gradedLensBlur(const cv::Mat& stack, const cv::Mat& farness, float maxRadius, double minShare) {
+    std::vector<cv::Mat> levels;
+    for (int k = 0; k < kBlurLevels; ++k) {
+        const double share = minShare + (1.0 - minShare) * k / (kBlurLevels - 1);
+        levels.push_back(lensBlur(stack, static_cast<float>(maxRadius * share)));
+    }
+    cv::Mat out(stack.size(), CV_8UC3);
+    for (int r = 0; r < out.rows; ++r) {
+        const float* f = farness.ptr<float>(r);
+        auto* dst = out.ptr<cv::Vec3b>(r);
+        for (int x = 0; x < out.cols; ++x) {
+            const float v = std::clamp(f[x], 0.f, 1.f) * (kBlurLevels - 1);
+            const int i = std::min(static_cast<int>(v), kBlurLevels - 2);
+            const float t = v - i;
+            const cv::Vec3b& p = levels[static_cast<size_t>(i)].ptr<cv::Vec3b>(r)[x];
+            const cv::Vec3b& q = levels[static_cast<size_t>(i) + 1].ptr<cv::Vec3b>(r)[x];
+            for (int k = 0; k < 3; ++k) dst[x][k] = cv::saturate_cast<uint8_t>(p[k] + (q[k] - p[k]) * t);
+        }
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -582,12 +1095,13 @@ double estimateNoise(const cv::Mat& rgba) {
 }  // namespace
 
 void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float strength,
-                 Stats* stats, cv::Mat* alphaOut) {
+                 Stats* stats, cv::Mat* alphaOut, const cv::Mat* subjectProb, const cv::Mat* disparity) {
     CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
     const cv::Size full = rgba.size();
     strength = std::clamp(strength, 0.1f, 2.5f);
 
-    // 1. Subject mask at the segmentation resolution.
+    // 1. Subject mask at the segmentation resolution: the segmentation network's when it
+    //    found the person, else face-seeded GrabCut.
     const cv::Size segSize = fitLongSide(full, kSegSide);
     const cv::Mat segRgb = resizedRgb(rgba, segSize);
     std::vector<cv::Rect> faceRects;
@@ -595,21 +1109,67 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
         const cv::Rect px = toPixels(f, segSize);
         if (px.width >= 4 && px.height >= 4) faceRects.push_back(px);
     }
-    cv::Mat fg = segmentSubject(segRgb, faceRects);
-    std::vector<cv::Rect> seeds = faceRects;
-    if (seeds.empty()) {
-        seeds.emplace_back(segSize.width * 2 / 5, segSize.height * 2 / 5, segSize.width / 5, segSize.height / 5);
+    cv::Mat fg;
+    if (subjectProb && !subjectProb->empty()) {
+        CV_Assert(subjectProb->type() == CV_32F);
+        fg = networkMask(*subjectProb, segSize, faceRects);
     }
-    cleanMask(fg, seeds);
+    // No face to confirm a person: the subject is what is at the distance in focus (see
+    // kFocusCenterSigma). The network's guess sets that distance and is merged in when the
+    // depth of field there covers much the same area; otherwise it is dropped.
+    DepthSubject focus;
+    double agreement = -1.0;
+    bool network = !fg.empty();
+    if (faceRects.empty() && disparity && !disparity->empty()) {
+        CV_Assert(disparity->type() == CV_32F);
+        if (network) {
+            focus = subjectByDepth(*disparity, segSize, &fg);
+            agreement = focus.mask.empty() ? 0.0 : maskAgreement(fg, focus.mask);
+            if (agreement >= kNetDepthAgreement) {
+                mergeGuess(focus, fg, segRgb);
+            } else {
+                focus = {};
+            }
+        }
+        if (focus.mask.empty()) {
+            focus = subjectByDepth(*disparity, segSize);
+            if (!focus.mask.empty()) network = false;
+        }
+    }
+    const bool byDepth = !focus.mask.empty();
+    if (byDepth) fg = focus.mask;
+    if (!network && !byDepth) {
+        fg = segmentSubject(segRgb, faceRects);
+        std::vector<cv::Rect> seeds = faceRects;
+        if (seeds.empty()) {
+            seeds.emplace_back(segSize.width * 2 / 5, segSize.height * 2 / 5, segSize.width / 5, segSize.height / 5);
+        }
+        cleanMask(fg, seeds, kHoleFrac, false, 0.0);
+    }
 
     // 2. Edge-aware matte.
     const cv::Size matteSize = fitLongSide(full, kMatteSide);
-    const cv::Mat alpha8 = refineMatte(segRgb, fg, resizedRgb(rgba, matteSize));
+    cv::Mat alpha8 = refineMatte(segRgb, fg, resizedRgb(rgba, matteSize));
+    if (byDepth) {
+        cv::Mat falloff;
+        cv::resize(focus.falloff, falloff, matteSize, 0, 0, cv::INTER_LINEAR);
+        cv::multiply(alpha8, falloff, alpha8, 1.0, CV_8U);
+    }
 
-    // 3. Lens blur of the background.
+    // 3. Lens blur of the background: graded by distance when there is usable depth (the
+    //    full radius at the far end, less for what is nearer the subject), else the full
+    //    radius everywhere.
     const cv::Size blurSize = fitLongSide(full, kBlurSide);
     const float radius = static_cast<float>(std::max(blurSize.width, blurSize.height) * kRadiusFrac * strength);
-    const cv::Mat blurred = lensBlur(rgba, blurSize, alpha8, radius);
+    const cv::Mat stack = lensStack(rgba, blurSize, alpha8);
+    cv::Mat farness;
+    if (disparity && !disparity->empty()) {
+        CV_Assert(disparity->type() == CV_32F);
+        farness = backgroundFarness(*disparity, alpha8, blurSize, false, byDepth ? &focus.scale : nullptr);
+    }
+    const bool graded = !farness.empty();
+    const cv::Mat blurred = graded ? gradedLensBlur(stack, farness, radius, byDepth ? kFocusMinBlur : kDepthMinBlur)
+                                   : lensBlur(stack, radius);
 
     // 4. Grain so the blurred background matches the sharp subject's texture.
     const double sigma = std::min(estimateNoise(rgba), 6.0);
@@ -645,10 +1205,161 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
 
     if (stats) {
         stats->faces = static_cast<int>(faceRects.size());
+        stats->network = network;
+        stats->byDepth = byDepth;
+        stats->networkDepthAgreement = agreement;
+        stats->graded = graded;
         stats->noiseSigma = sigma;
         stats->subjectArea = cv::mean(alpha8)[0] / 255.0;
     }
     if (alphaOut) alpha8.copyTo(*alphaOut);
+}
+
+float frameMotion(const cv::Mat& rgba, std::vector<float>& state) {
+    CV_Assert(rgba.type() == CV_8UC4);
+    constexpr int kSide = 64, kGrid = 4;
+    if (rgba.cols < kSide || rgba.rows < kSide) return -1.f;
+    const int tw = rgba.cols >= rgba.rows ? kSide : std::max(8, kSide * rgba.cols / rgba.rows);
+    const int th = rgba.cols >= rgba.rows ? std::max(8, kSide * rgba.rows / rgba.cols) : kSide;
+    cv::Mat small, gray, cur;
+    cv::resize(rgba, small, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
+    cv::cvtColor(small, gray, cv::COLOR_RGBA2GRAY);
+    gray.convertTo(cur, CV_32F);
+    cv::GaussianBlur(cur, cur, cv::Size(3, 3), 0);
+
+    const size_t count = static_cast<size_t>(tw) * static_cast<size_t>(th);
+    const bool hasPrevious = state.size() == count + 2 && static_cast<int>(state[0]) == tw && static_cast<int>(state[1]) == th;
+    float moved = -1.f;
+    if (hasPrevious) {
+        const cv::Mat prev(th, tw, CV_32F, state.data() + 2);
+        cv::Mat dt = cur - prev;
+        dt -= cv::mean(dt)[0];  // exposure changes are not motion
+        const cv::Mat mid = 0.5 * (cur + prev);
+        cv::Mat dx, dy;
+        cv::Sobel(mid, dx, CV_32F, 1, 0, 1, 0.5);
+        cv::Sobel(mid, dy, CV_32F, 0, 1, 1, 0.5);
+        moved = 0.f;
+        for (int gy = 0; gy < kGrid; ++gy) {
+            for (int gx = 0; gx < kGrid; ++gx) {
+                const cv::Rect cell(1 + gx * (tw - 2) / kGrid, 1 + gy * (th - 2) / kGrid, (tw - 2) / kGrid,
+                                    (th - 2) / kGrid);
+                double sxx = 0, sxy = 0, syy = 0, sxt = 0, syt = 0, absT = 0, absG = 0;
+                for (int y = cell.y; y < cell.y + cell.height; ++y) {
+                    const float* px = dx.ptr<float>(y);
+                    const float* py = dy.ptr<float>(y);
+                    const float* pt = dt.ptr<float>(y);
+                    for (int x = cell.x; x < cell.x + cell.width; ++x) {
+                        sxx += px[x] * px[x];
+                        sxy += px[x] * py[x];
+                        syy += py[x] * py[x];
+                        sxt += px[x] * pt[x];
+                        syt += py[x] * pt[x];
+                        absT += std::fabs(pt[x]);
+                        absG += std::sqrt(px[x] * px[x] + py[x] * py[x]);
+                    }
+                }
+                const double n = cell.area();
+                if (absG / n < kMotionMinContrast) continue;  // a blank wall says nothing either way
+                // Lucas-Kanade, regularized so that a cell with contrast in one direction
+                // only reports the motion across it rather than noise along it.
+                const double reg = 0.5 * n;
+                const double a = sxx + reg, d = syy + reg, det = a * d - sxy * sxy;
+                const double vx = (-sxt * d + syt * sxy) / det, vy = (-syt * a + sxt * sxy) / det;
+                double v = std::sqrt(vx * vx + vy * vy);
+                // Too far for that estimate (it assumes a pixel or less): the plain frame
+                // difference relative to the local contrast, roughly the pixels moved.
+                const double jump = absT / absG;
+                if (jump > kMotionJump) v = std::max(v, jump);
+                moved = std::max(moved, static_cast<float>(v / std::max(tw, th)));
+            }
+        }
+    }
+    state.resize(count + 2);
+    state[0] = static_cast<float>(tw);
+    state[1] = static_cast<float>(th);
+    for (int y = 0; y < th; ++y) {
+        std::copy(cur.ptr<float>(y), cur.ptr<float>(y) + tw, state.begin() + 2 + static_cast<long>(y) * tw);
+    }
+    return moved;
+}
+
+cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize) {
+    CV_Assert(subjectProb.type() == CV_32F && !subjectProb.empty());
+    if (disparity.empty()) return {};
+    CV_Assert(disparity.type() == CV_32F);
+    const cv::Size size = fitLongSide(frameSize, kPreviewFarnessWork);
+    cv::Mat prob, subject8;
+    cv::resize(subjectProb, prob, size, 0, 0, cv::INTER_LINEAR);
+    prob.convertTo(subject8, CV_8U, 255.0);
+    const cv::Mat farness = backgroundFarness(disparity, subject8, size, true);
+    if (farness.empty()) return {};
+    cv::Mat small;
+    cv::resize(farness, small, fitLongSide(size, kPreviewFarnessSide), 0, 0, cv::INTER_AREA);
+    return small;
+}
+
+void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float strength, cv::Mat& overlay,
+                          const cv::Mat* farness) {
+    CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
+    CV_Assert(subjectProb.type() == CV_32F && !subjectProb.empty());
+    CV_Assert(overlay.type() == CV_8UC4 && overlay.size() == rgba.size());
+    const cv::Size size = rgba.size();
+    strength = std::clamp(strength, 0.1f, 2.5f);
+    const bool graded = farness && !farness->empty();
+    if (graded) CV_Assert(farness->type() == CV_32F);
+
+    // Opacity, worked out small (it is smooth, and the frame may be several times larger):
+    // the background share per pixel, a soft decision around the network's 0.5, with a
+    // feathered edge (see kPreviewFeatherFrac).
+    const cv::Size maskSize = fitLongSide(size, kPreviewMaskSide);
+    cv::Mat prob;
+    cv::resize(subjectProb, prob, maskSize, 0, 0, cv::INTER_LINEAR);
+    cv::Mat t = cv::min(cv::max((prob - kPreviewLow) * (1.0 / (kPreviewHigh - kPreviewLow)), 0.0), 1.0);
+    const cv::Mat background = 1.0 - t.mul(t).mul(3.0 - 2.0 * t);
+    const double feather = std::max(0.8, kPreviewFeatherFrac * std::max(maskSize.width, maskSize.height));
+    cv::Mat soft;
+    cv::GaussianBlur(background, soft, cv::Size(0, 0), feather, feather, cv::BORDER_REPLICATE);
+    cv::Mat u = cv::min(cv::max((soft - kPreviewFeatherLow) * (1.0 / (kPreviewFeatherHigh - kPreviewFeatherLow)), 0.0), 1.0);
+    cv::Mat opacitySmall, opacity;
+    cv::Mat(u.mul(u).mul(3.0 - 2.0 * u)).convertTo(opacitySmall, CV_8U, 255.0);
+    cv::resize(opacitySmall, opacity, size, 0, 0, cv::INTER_LINEAR);
+
+    // The blur: a Gaussian with kPreviewStrength of the spread of the capture's disc (radius r
+    // -> standard deviation r / 2), on the 8-bit frame as it is. It is too faint for the
+    // subject's colors to reach the opaque part of the feather, so they are not masked out of
+    // it as they are for the photo. Graded by distance like the capture (gradedLensBlur): a
+    // copy at kDepthMinBlur of that spread and one at all of it, mixed per pixel by farness;
+    // without farness, the full spread everywhere.
+    const double sigma =
+            std::max(0.6, 0.5 * kRadiusFrac * std::max(size.width, size.height) * strength * kPreviewStrength);
+    cv::Mat rgb, farBlur, nearBlur, far;
+    cv::cvtColor(rgba, rgb, cv::COLOR_RGBA2RGB);
+    cv::GaussianBlur(rgb, farBlur, cv::Size(0, 0), sigma, sigma, cv::BORDER_REFLECT);
+    if (graded) {
+        const double s = std::max(0.5, sigma * kDepthMinBlur);
+        cv::GaussianBlur(rgb, nearBlur, cv::Size(0, 0), s, s, cv::BORDER_REFLECT);
+        cv::Mat farSmall;
+        farness->convertTo(farSmall, CV_8U, 255.0);
+        cv::resize(farSmall, far, size, 0, 0, cv::INTER_LINEAR);
+    }
+
+    for (int r = 0; r < size.height; ++r) {
+        const uint8_t* a = opacity.ptr<uint8_t>(r);
+        const uint8_t* f = graded ? far.ptr<uint8_t>(r) : nullptr;
+        const uint8_t* p = farBlur.ptr<uint8_t>(r);
+        const uint8_t* q = graded ? nearBlur.ptr<uint8_t>(r) : nullptr;
+        uint8_t* dst = overlay.ptr<uint8_t>(r);
+        for (int x = 0; x < size.width; ++x) {
+            const int alpha = a[x];
+            for (int k = 0; k < 3; ++k) {
+                // Near and far copies mixed by farness, then premultiplied by alpha.
+                int v = p[x * 3 + k];
+                if (f) v = (q[x * 3 + k] * (255 - f[x]) + v * f[x] + 127) / 255;
+                dst[x * 4 + k] = static_cast<uint8_t>((v * alpha + 127) / 255);
+            }
+            dst[x * 4 + 3] = static_cast<uint8_t>(alpha);
+        }
+    }
 }
 
 }  // namespace portrait

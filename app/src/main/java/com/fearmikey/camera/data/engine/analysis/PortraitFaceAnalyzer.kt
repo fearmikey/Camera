@@ -1,18 +1,38 @@
 package com.fearmikey.camera.data.engine.analysis
 
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.RectF
+import android.os.PerformanceHintManager
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
 import androidx.camera.core.ImageProxy
 import androidx.camera.view.TransformExperimental
 import androidx.camera.view.transform.ImageProxyTransformFactory
 import androidx.camera.view.transform.OutputTransform
 import com.fearmikey.camera.data.engine.processing.FaceLocator
+import com.fearmikey.camera.data.engine.processing.NativeVisionBridge
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * One live Portrait-mode face update.
+ * One live Portrait-mode viewfinder update.
  *
- * @param faces Head boxes normalized (0..1) to the upright analysis frame, largest first.
- * @param transform Maps the upright analysis frame to sensor space; combine it with
+ * @param faces Head boxes normalized (0..1) to the analysis frame as the portrait-locked
+ *   viewfinder shows it (so a head is sideways in it when the phone is), largest first.
+ * @param transform Maps that frame to sensor space; combine it with
  *   PreviewView.outputTransform in a CoordinateTransform to draw on the preview.
+ * @param backgroundBlur Live preview of the effect, covering the same frame at a lower
+ *   resolution: the blurred background with the people transparent (premultiplied alpha, a
+ *   feathered edge), to be drawn over the camera preview. Null when the live blur is
+ *   unavailable. Never recycled by the analyzer (the UI may still be drawing it).
+ * @param blurVisible False while [backgroundBlur] is older than the last movement in the
+ *   picture (or a photo is being finished): it would sit beside the people, so the UI fades
+ *   it out until an overlay from the settled picture arrives.
  */
 @androidx.annotation.OptIn(TransformExperimental::class)
 class PortraitFaceFrame(
@@ -20,6 +40,8 @@ class PortraitFaceFrame(
     val transform: OutputTransform?,
     val frameWidth: Int,
     val frameHeight: Int,
+    val backgroundBlur: Bitmap? = null,
+    val blurVisible: Boolean = true,
 ) {
     companion object {
         val EMPTY = PortraitFaceFrame(emptyList(), null, 0, 0)
@@ -27,64 +49,471 @@ class PortraitFaceFrame(
 }
 
 /**
- * Portrait mode's live face tracking: runs the same framework face detector the capture
- * pipeline uses on every [FRAME_SKIP]th analysis frame, so the viewfinder shows which people
- * will be kept sharp. Reports every detection while faces are visible and once when they leave.
+ * Portrait mode's live viewfinder analysis.
+ *
+ * Live blur (when [prepareBlur] is given): the capture's person-segmentation network runs on
+ * a small copy of the frame, and the blurred background is published as an overlay for the
+ * camera preview, so the viewfinder shows roughly what the photo will look like. The overlay
+ * is drawn over a preview that keeps moving, so everything here is about keeping it fresh:
+ * the network has a thread of its own that always takes the newest frame (frames arriving
+ * while it is busy are dropped, never queued), and nothing else runs on that thread. The
+ * network runs on that one thread only (see nativePortraitPreview: spread over OpenCV's
+ * workers every thread idles most of the time and the phone clocks them all down), and with
+ * [performanceHints] the thread has a hint session with a per-overlay target.
+ *
+ * Even so an overlay shows the picture of 0.1 to 0.25 s ago (measured on a Pixel 10 Pro XL),
+ * which is fine while things are still and wrong when they move: the blur would trail the
+ * person and cover the face. So every analysis frame is compared with the one before
+ * (NativeVisionBridge.nativeFrameMotion), and while anything in the picture moves faster than
+ * the overlay's soft edge can hide, updates say [PortraitFaceFrame.blurVisible] = false. The
+ * blur comes back with the first overlay made from a frame taken after the movement ended.
+ * It is hidden the same way while [paused] (a photo being finished needs the cores).
+ *
+ * Graded blur (when [prepareDepth] is given too): about once a second a third thread runs the
+ * capture's depth network on a frame and keeps how far the background is from the people
+ * (NativeVisionBridge.nativePortraitPreviewDepth). The overlays in between are graded with
+ * that map, so the blur grows with distance as in the photo; until the first one arrives, or
+ * when the scene has no usable depth, the blur is uniform.
+ *
+ * Faces: the framework face detector the capture pipeline uses, on every [FRAME_SKIP]th
+ * analysis frame and on a second thread, so the viewfinder shows which people will be kept
+ * sharp without holding up the blur.
+ *
+ * [processFrame] itself (the camera's analysis thread) only makes the small copies and hands
+ * them over. All jobs need people upright, so the copies are also turned by [deviceRotation]
+ * (the capture is upright in the world too) and the results are mapped back to the
+ * viewfinder's frame. An update is sent for every overlay, and for every face detection that
+ * found faces or was the first to find none.
  */
 @androidx.annotation.OptIn(TransformExperimental::class)
-class PortraitFaceAnalyzer(private val onUpdate: (PortraitFaceFrame) -> Unit) {
-    private var frameCounter = 0
-    private var hadFaces = true // report the first (possibly empty) result
+class PortraitFaceAnalyzer(
+    /** Extra clockwise rotation (0/90/180/270) that turns the portrait frame upright in the world. */
+    private val deviceRotation: () -> Int = { 0 },
+    /** Enables the live blur; called once, on the blur thread, to load the model. */
+    private val prepareBlur: (() -> Unit)? = null,
+    /** Blur strength of the shot that would be taken now (PortraitAperture.blurStrength). */
+    private val blurStrength: () -> Float = { 1f },
+    /** Grades the live blur by distance; called once, on the depth thread, to load that model. */
+    private val prepareDepth: (() -> Unit)? = null,
+    /** Keeps the blur thread on a fast core (see the class comment); null = no hints. */
+    private val performanceHints: PerformanceHintManager? = null,
+    /** True while the live blur should stand aside (asked on the analysis thread, every frame). */
+    private val paused: () -> Boolean = { false },
+    /** Called from the blur or the face thread, in publishing order. */
+    private val onUpdate: (PortraitFaceFrame) -> Unit,
+) {
+    /** The analysis frame both results refer to. */
+    private class Geometry(val transform: OutputTransform?, val width: Int, val height: Int)
 
+    /** The depth thread's result: valid for frames turned by the same [extra] rotation. */
+    private class Farness(val values: FloatArray, val extra: Int)
+
+    private val blurWorker = LatestOnlyWorker("PortraitBlur")
+    private val faceWorker = LatestOnlyWorker("PortraitFaces")
+    private val depthWorker = LatestOnlyWorker("PortraitDepth")
+
+    // Analysis thread only.
+    private var frameCounter = 0
     private val transformFactory = ImageProxyTransformFactory().apply {
         isUsingCropRect = false // ImageProxy.toBitmap() returns the full buffer
         isUsingRotationDegrees = true // boxes are relative to the upright frame
     }
-    private var cachedTransform: OutputTransform? = null
+    private var cachedGeometry: Geometry? = null
     private var cachedKey = 0L
+    private val motionState = FloatArray(NativeVisionBridge.FRAME_MOTION_STATE_SIZE)
+    private var lastMotionSampleNs = 0L
+    private val recentSpeeds = DoubleArray(3)
+    private var recentSpeedIndex = 0
+    private var moving = false
+
+    /** Timestamp of the last frame in which the picture moved (or the blur was paused). */
+    @Volatile
+    private var lastUnsteadyFrameNs = Long.MIN_VALUE
+    private val motionSamples = AtomicInteger(0)
+    private val movingSamples = AtomicInteger(0)
+
+    // The latest of each result, combined into every update. Guarded by [lock].
+    private val lock = Any()
+    private var closed = false
+    private var faces: List<RectF> = emptyList()
+    private var hadFaces = true // report the first (possibly empty) result
+    private var blur: Bitmap? = null
+    private var blurShown = false
+    private var geometry = Geometry(null, 0, 0)
+
+    @Volatile
+    private var blurEnabled = prepareBlur != null
+
+    // Written by the depth thread (the first by the blur thread), read by the others.
+    @Volatile
+    private var firstOverlayDone = false
+    @Volatile
+    private var farness: Farness? = null
+    @Volatile
+    private var depthExtra = -1
+    @Volatile
+    private var nextDepthAtMs = 0L
+
+    // Depth thread only.
+    private var depthPrepared = false
+
+    // Blur thread only.
+    private var blurPrepared = false
+    private var hintSession: PerformanceHintManager.Session? = null
+    private var lastPublishMs = 0L
+    private var statFrames = 0
+    private var statRenderMs = 0L
+    private var statPeriodMs = 0L
+    private var statLagMs = 0L
+    private var statLagFrames = 0
+
+    /**
+     * How the live blur has been keeping up lately, for the capture note: milliseconds per
+     * overlay (network + rendering), between overlays, and from the frame's exposure to its
+     * overlay being handed to the UI (-1 if the camera's clock is not comparable), and the
+     * percentage of frames in which the picture moved (blur hidden), as
+     * "render,period,lag,moving". Null until the first [LOG_EVERY] overlays.
+     */
+    @Volatile
+    var timingNote: String? = null
+        private set
 
     fun processFrame(image: ImageProxy) {
-        if (frameCounter++ % FRAME_SKIP != 0) return
-        val bitmap = try {
-            image.toUprightBitmap(MAX_SIDE)
+        val extra = normalizeDegrees(deviceRotation())
+        val live = blurEnabled && !paused()
+        if (blurEnabled) {
+            if (live) trackMotion(image) else markUnsteady(image.imageInfo.timestamp)
+        }
+        val wantBlur = live && blurWorker.idle
+        val wantFaces = frameCounter++ % FRAME_SKIP == 0 && faceWorker.idle
+        // Depth: after the first overlay (the blur thread's start-up comes first), then at
+        // most every so often, and at once when the phone was turned (the old map is for
+        // frames seen the other way up).
+        val wantDepth = live && prepareDepth != null && firstOverlayDone && depthWorker.idle &&
+            (SystemClock.elapsedRealtime() >= nextDepthAtMs || depthExtra != extra)
+        if (!wantBlur && !wantFaces && !wantDepth) return
+
+        val raw = try {
+            image.toBitmap()
         } catch (e: Exception) {
             return
         }
-        val faces = try {
-            FaceLocator.findFaces(bitmap)
+        try {
+            val rotation = image.imageInfo.rotationDegrees
+            val frame = geometryFor(image, rotation)
+            if (wantBlur) {
+                val small = raw.uprightCopy(BLUR_MAX_SIDE, rotation + extra)
+                val frameTimeNs = image.imageInfo.timestamp
+                if (!blurWorker.submit { renderBlur(small, extra, frame, frameTimeNs) }) small.recycle()
+            }
+            if (wantDepth) {
+                val small = raw.uprightCopy(DEPTH_MAX_SIDE, rotation + extra)
+                if (!depthWorker.submit { estimateDepth(small, extra) }) small.recycle()
+            }
+            if (wantFaces) {
+                val upright = raw.uprightCopy(MAX_SIDE, rotation + extra)
+                if (!faceWorker.submit { detectFaces(upright, extra, frame) }) upright.recycle()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Frame skipped: ${e.message}")
         } finally {
-            bitmap.recycle()
+            raw.recycle()
         }
-        if (faces.isEmpty() && !hadFaces) return
-        hadFaces = faces.isNotEmpty()
-
-        val rotation = image.imageInfo.rotationDegrees
-        val rotated = rotation % 180 != 0
-        onUpdate(
-            PortraitFaceFrame(
-                faces = faces,
-                transform = transformFor(image, rotation),
-                frameWidth = if (rotated) image.height else image.width,
-                frameHeight = if (rotated) image.width else image.height,
-            )
-        )
     }
 
-    private fun transformFor(image: ImageProxy, rotation: Int): OutputTransform? {
-        val key = (image.width.toLong() shl 32) or (image.height.toLong() shl 16) or rotation.toLong()
-        if (cachedTransform == null || key != cachedKey) {
-            cachedTransform = try {
-                transformFactory.getOutputTransform(image)
-            } catch (e: Exception) {
-                null
+    /**
+     * Analysis thread: compares [image] with the previous frame and hides the blur while the
+     * picture moves faster than its soft edge can cover at the overlay's delay. Movement
+     * starts at [MOTION_START] and ends below [MOTION_STOP] (frame long sides per second).
+     */
+    private fun trackMotion(image: ImageProxy) {
+        val time = image.imageInfo.timestamp
+        val moved = try {
+            val plane = image.planes.firstOrNull()
+            if (plane == null || plane.pixelStride != 4 || !plane.buffer.isDirect) return
+            NativeVisionBridge.nativeFrameMotion(plane.buffer, image.width, image.height, plane.rowStride, motionState)
+        } catch (e: Exception) {
+            return
+        }
+        val seconds = (time - lastMotionSampleNs) / 1e9
+        lastMotionSampleNs = time
+        if (moved < 0f || seconds <= 0.0 || seconds > MOTION_MAX_GAP_S) return
+        // The median of the last three: one odd frame (a flicker of the light, a dropped
+        // frame) neither hides the blur nor brings it back.
+        recentSpeeds[recentSpeedIndex++ % recentSpeeds.size] = moved / seconds
+        val speed = recentSpeeds.sorted()[recentSpeeds.size / 2]
+        moving = speed > if (moving) MOTION_STOP else MOTION_START
+        motionSamples.incrementAndGet()
+        if (moving) {
+            movingSamples.incrementAndGet()
+            markUnsteady(time)
+        }
+    }
+
+    /** Analysis thread: the overlays of frames up to [frameTimeNs] are not to be shown. */
+    private fun markUnsteady(frameTimeNs: Long) {
+        lastUnsteadyFrameNs = frameTimeNs
+        synchronized(lock) {
+            if (closed || !blurShown) return
+            blurShown = false
+            publishLocked()
+        }
+    }
+
+    /** Stops the threads; nothing is published after this returns. */
+    fun close() {
+        synchronized(lock) { closed = true }
+        blurWorker.shutdown {
+            hintSession?.close()
+            hintSession = null
+        }
+        faceWorker.shutdown()
+        depthWorker.shutdown()
+    }
+
+    /** Depth thread: how far the background of [small] (recycled here) is from the people. */
+    private fun estimateDepth(small: Bitmap, extra: Int) {
+        val started = SystemClock.elapsedRealtime()
+        val values = try {
+            if (!depthPrepared) {
+                depthPrepared = true
+                prepareDepth?.invoke()
             }
+            NativeVisionBridge.nativePortraitPreviewDepth(small)
+        } finally {
+            small.recycle()
+        }
+        farness = values?.let { Farness(it, extra) }
+        depthExtra = extra
+        // Rest a few times as long as it took: the depth network shares the cores with the
+        // per-frame work, which matters more.
+        val now = SystemClock.elapsedRealtime()
+        nextDepthAtMs = now + ((now - started) * DEPTH_REST_FACTOR).coerceIn(DEPTH_MIN_REST_MS, DEPTH_MAX_REST_MS)
+    }
+
+    /** Face thread: head boxes of [upright] (recycled here), mapped to the viewfinder's frame. */
+    private fun detectFaces(upright: Bitmap, extra: Int, frame: Geometry) {
+        val found = try {
+            FaceLocator.findFaces(upright)
+        } finally {
+            upright.recycle()
+        }
+        val mapped = if (extra == 0) found else found.map { rotateNormalized(it, 360 - extra) }
+        synchronized(lock) {
+            if (closed || (mapped.isEmpty() && !hadFaces)) return
+            hadFaces = mapped.isNotEmpty()
+            faces = mapped
+            geometry = frame
+            publishLocked()
+        }
+    }
+
+    /** Blur thread: the background-blur overlay for [small] (recycled here). */
+    private fun renderBlur(small: Bitmap, extra: Int, frame: Geometry, frameTimeNs: Long) {
+        if (!blurPrepared) {
+            blurPrepared = true
+            try {
+                prepareBlur?.invoke()
+            } catch (e: Exception) {
+                Log.w(TAG, "Live blur model: ${e.message}")
+            }
+            hintSession = openHintSession()
+        }
+        val started = SystemClock.elapsedRealtime()
+        val startedNs = SystemClock.elapsedRealtimeNanos()
+        val overlay = Bitmap.createBitmap(small.width, small.height, Bitmap.Config.ARGB_8888)
+        val ok = try {
+            val far = farness?.takeIf { it.extra == extra }?.values
+            NativeVisionBridge.nativePortraitPreview(small, overlay, blurStrength(), far)
+        } finally {
+            small.recycle()
+        }
+        if (!ok) {
+            // No model (it failed to load): brackets only from here on.
+            blurEnabled = false
+            overlay.recycle()
+            Log.w(TAG, "Live blur unavailable")
+            synchronized(lock) {
+                if (closed) return
+                blur = null
+                blurShown = false
+                publishLocked()
+            }
+            return
+        }
+        // Back from world-upright to the portrait viewfinder's frame.
+        val result = if (extra == 0) {
+            overlay
+        } else {
+            Bitmap.createBitmap(
+                overlay, 0, 0, overlay.width, overlay.height,
+                Matrix().apply { postRotate(-extra.toFloat()) }, true
+            ).also { if (it !== overlay) overlay.recycle() }
+        }
+        synchronized(lock) {
+            if (closed) return
+            blur = result
+            geometry = frame
+            // Shown only if nothing has moved since this overlay's frame was taken.
+            blurShown = frameTimeNs > lastUnsteadyFrameNs
+            publishLocked()
+        }
+        firstOverlayDone = true
+        try {
+            hintSession?.reportActualWorkDuration((SystemClock.elapsedRealtimeNanos() - startedNs).coerceAtLeast(1))
+        } catch (e: Exception) {
+            hintSession = null
+        }
+        recordTiming(started, frameTimeNs, result)
+    }
+
+    /**
+     * Blur thread: a hint session for this thread (the whole overlay is made on it), or null
+     * where the system offers none.
+     */
+    private fun openHintSession(): PerformanceHintManager.Session? {
+        val hints = performanceHints ?: return null
+        return try {
+            hints.createHintSession(intArrayOf(Process.myTid()), TARGET_OVERLAY_NS).also {
+                Log.i(TAG, "Performance hints: ${if (it != null) "on" else "unsupported"}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "No performance hints: ${e.message}")
+            null
+        }
+    }
+
+    private fun publishLocked() {
+        onUpdate(PortraitFaceFrame(faces, geometry.transform, geometry.width, geometry.height, blur, blurShown))
+    }
+
+    private fun recordTiming(started: Long, frameTimeNs: Long, result: Bitmap) {
+        val now = SystemClock.elapsedRealtime()
+        statRenderMs += now - started
+        if (lastPublishMs != 0L) statPeriodMs += now - lastPublishMs
+        lastPublishMs = now
+        // Most cameras stamp frames on the elapsedRealtime clock; if this one does not, the
+        // difference is meaningless and is left out.
+        val lag = (SystemClock.elapsedRealtimeNanos() - frameTimeNs) / 1_000_000
+        if (lag in 0..MAX_PLAUSIBLE_LAG_MS) {
+            statLagMs += lag
+            statLagFrames++
+        }
+        if (++statFrames < LOG_EVERY) return
+        val render = statRenderMs / statFrames
+        val period = statPeriodMs / (statFrames - 1)
+        val behind = if (statLagFrames > 0) statLagMs / statLagFrames else -1L
+        val samples = motionSamples.getAndSet(0)
+        val movingShare = if (samples > 0) movingSamples.getAndSet(0) * 100 / samples else 0
+        timingNote = "$render,$period,$behind,$movingShare"
+        Log.i(
+            TAG,
+            "Live blur: $render ms per overlay, one every $period ms, $behind ms behind the camera, " +
+                "picture moving in $movingShare% of $samples frames (${result.width}x${result.height})"
+        )
+        statFrames = 0
+        statRenderMs = 0
+        statPeriodMs = 0
+        statLagMs = 0
+        statLagFrames = 0
+        lastPublishMs = 0
+    }
+
+    private fun geometryFor(image: ImageProxy, rotation: Int): Geometry {
+        val key = (image.width.toLong() shl 32) or (image.height.toLong() shl 16) or rotation.toLong()
+        cachedGeometry?.takeIf { key == cachedKey }?.let { return it }
+        val transform = try {
+            transformFactory.getOutputTransform(image)
+        } catch (e: Exception) {
+            null
+        }
+        val rotated = rotation % 180 != 0
+        return Geometry(
+            transform,
+            if (rotated) image.height else image.width,
+            if (rotated) image.width else image.height,
+        ).also {
+            cachedGeometry = it
             cachedKey = key
         }
-        return cachedTransform
+    }
+
+    /**
+     * A thread that runs one job at a time and refuses another while it is busy, so its work
+     * always starts from the newest frame instead of a queue of old ones.
+     */
+    private class LatestOnlyWorker(name: String) {
+        private val executor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, name) }
+        private val busy = AtomicBoolean(false)
+
+        val idle: Boolean get() = !busy.get()
+
+        /** False if busy or shut down: the caller keeps ownership of what [job] would have used. */
+        fun submit(job: () -> Unit): Boolean {
+            if (!busy.compareAndSet(false, true)) return false
+            return try {
+                executor.execute {
+                    try {
+                        job()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Analysis job failed: ${e.message}")
+                    } finally {
+                        busy.set(false)
+                    }
+                }
+                true
+            } catch (e: RejectedExecutionException) {
+                busy.set(false)
+                false
+            }
+        }
+
+        /** Lets the running job finish, then runs [last] (if any) on the thread and ends it. */
+        fun shutdown(last: (() -> Unit)? = null) {
+            if (last != null) {
+                try {
+                    executor.execute {
+                        try {
+                            last()
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Analysis cleanup failed: ${e.message}")
+                        }
+                    }
+                } catch (e: RejectedExecutionException) {
+                    // Already shut down.
+                }
+            }
+            executor.shutdown()
+        }
     }
 
     private companion object {
+        const val TAG = "PortraitFaceAnalyzer"
         const val FRAME_SKIP = 3
         const val MAX_SIDE = 480
+        /**
+         * The overlay's size. The network only sees 192 x 192 of it, but the faint blur shows
+         * the overlay's own pixels: at 256 its edges were visibly stair-stepped on the screen.
+         */
+        const val BLUR_MAX_SIDE = 512
+        /** Both networks squeeze the depth thread's frame to 256 px or less anyway. */
+        const val DEPTH_MAX_SIDE = 256
+        /** What an overlay should take (a camera frame); the hint session works towards it. */
+        const val TARGET_OVERLAY_NS = 33_000_000L
+        /**
+         * Movement that hides the blur, in frame long sides per second, and the speed below
+         * which it counts as over. At the overlay's delay of up to a quarter second the
+         * first is about the width of its soft edge (kPreviewFeatherFrac in PortraitEngine.cpp);
+         * a viewfinder held still measured 0.01 to 0.05 in a screen recording, movement 0.3 to 5
+         * (tools/portrait-harness/motion.cpp runs the same measure over recorded frames).
+         */
+        const val MOTION_START = 0.15
+        const val MOTION_STOP = 0.10
+        const val MOTION_MAX_GAP_S = 1.0
+        const val DEPTH_REST_FACTOR = 3L
+        const val DEPTH_MIN_REST_MS = 800L
+        const val DEPTH_MAX_REST_MS = 3000L
+        const val LOG_EVERY = 90
+        const val MAX_PLAUSIBLE_LAG_MS = 2000L
     }
 }

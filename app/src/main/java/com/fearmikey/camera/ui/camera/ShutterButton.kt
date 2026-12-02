@@ -90,6 +90,8 @@ private val DiscSize = 72.dp
 private val GlyphDiscSize = 56.dp
 private val StopSize = 30.dp
 private val PanoramaStopSize = 36.dp
+/** White stop square of a capture that can be finished early (Night). */
+private val CaptureStopSize = 38.dp
 /** Hold time before a press becomes QuickTake / hold-to-record (taps are well under this). */
 private const val LONG_PRESS_MS = 300L
 
@@ -99,7 +101,8 @@ private const val LONG_PRESS_MS = 300L
  * rounded square (stop) in the ring, panorama sweep = dark disc with a white stop square.
  * Pressing shrinks the inner shape (springs back on release); a photo tap also sends a short
  * ring pulse outwards. [progress] (0..1, null = none) turns the ring into a progress arc for
- * multi-frame captures. The footprint is always [ShutterSize], whatever the state.
+ * multi-frame captures. [stopCapture] (a Night capture that a tap finishes early) shows a white
+ * stop square in a white ring. The footprint is always [ShutterSize], whatever the state.
  *
  * A tap calls [onCapture]; holding for [LONG_PRESS_MS] calls [onLongPressStart] and [onLongPressEnd] on
  * release (QuickTake / hold to record). A null [onLongPressStart] makes a hold act as a tap.
@@ -112,6 +115,7 @@ fun ShutterButton(
     onCapture: () -> Unit,
     modifier: Modifier = Modifier,
     progress: Float? = null,
+    stopCapture: Boolean = false,
     onLongPressStart: (() -> Unit)? = null,
     onLongPressEnd: () -> Unit = {},
 ) {
@@ -126,12 +130,13 @@ fun ShutterButton(
     var pressed by remember { mutableStateOf(false) }
     val pulse = remember { Animatable(1f) }
 
-    val stop = isRecording || isPanoramaCapturing
+    val stop = isRecording || isPanoramaCapturing || stopCapture
     val morphSpring = spring<androidx.compose.ui.unit.Dp>(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow)
     val innerSize by animateDpAsState(
         when {
             isPanoramaCapturing -> PanoramaStopSize
             isRecording -> StopSize
+            stopCapture -> CaptureStopSize
             style.hasGlyphDisc -> GlyphDiscSize
             else -> DiscSize
         },
@@ -150,6 +155,7 @@ fun ShutterButton(
         },
         tween(240), label = "shutterColor"
     )
+    val ringColor by animateColorAsState(if (stopCapture) Color.White else RingColor, tween(200), label = "shutterRingColor")
     // Panorama sweep: the ring gives way to a translucent disc behind the stop square.
     val ringAlpha by animateFloatAsState(if (isPanoramaCapturing) 0f else 1f, tween(220), label = "shutterRing")
     val pressScale by animateFloatAsState(
@@ -181,6 +187,7 @@ fun ShutterButton(
                 contentDescription = when {
                     isPanoramaCapturing -> "Stop panorama"
                     isRecording -> "Stop recording"
+                    stopCapture -> "Finish photo now"
                     style.records -> "Start recording"
                     style == ShutterStyle.PANORAMA -> "Start panorama"
                     else -> "Take photo"
@@ -264,14 +271,14 @@ fun ShutterButton(
                     )
                 } else {
                     drawCircle(
-                        color = RingColor.copy(alpha = ringAlpha),
+                        color = ringColor.copy(alpha = ringAlpha),
                         radius = ringRadius, style = Stroke(ringPx)
                     )
                 }
             }
 
             val side = innerSize.toPx() * pressScale
-            val corner = lerp(side / 2f, (if (isPanoramaCapturing) 10.dp else 8.dp).toPx(), squareness)
+            val corner = lerp(side / 2f, (if (isPanoramaCapturing || stopCapture) 10.dp else 8.dp).toPx(), squareness)
                 .coerceIn(0f, side / 2f)
             drawRoundRect(
                 color = innerColor.copy(alpha = innerColor.alpha * innerAlpha),
@@ -347,7 +354,7 @@ fun RecordingTimerPill(duration: String, isPaused: Boolean, modifier: Modifier =
     }
 }
 
-@Preview(widthDp = 520, heightDp = 140, showBackground = true, backgroundColor = 0xFF000000)
+@Preview(widthDp = 640, heightDp = 140, showBackground = true, backgroundColor = 0xFF000000)
 @Composable
 private fun ShutterButtonPreview() {
     Row(
@@ -360,6 +367,7 @@ private fun ShutterButtonPreview() {
         ShutterButton(ShutterStyle.VIDEO, isRecording = true, isPanoramaCapturing = false, onCapture = {})
         ShutterButton(ShutterStyle.PHOTO, isRecording = false, isPanoramaCapturing = false, onCapture = {}, progress = 0.6f)
         ShutterButton(ShutterStyle.SLOW_MOTION, isRecording = false, isPanoramaCapturing = false, onCapture = {})
+        ShutterButton(ShutterStyle.PHOTO, isRecording = false, isPanoramaCapturing = false, onCapture = {}, stopCapture = true)
     }
 }
 

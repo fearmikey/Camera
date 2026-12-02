@@ -61,15 +61,17 @@ class UserPreferencesRepository(private val context: Context) {
             UserPreferences(
                 aspectRatio = enumOr(preferences[PreferencesKeys.ASPECT_RATIO], AspectRatio.RATIO_4_3),
                 videoResolution = enumOr(preferences[PreferencesKeys.VIDEO_RESOLUTION], VideoResolution.RES_1080P),
-                showLeveler = preferences[PreferencesKeys.SHOW_LEVELER] ?: false,
+                showLeveler = preferences[PreferencesKeys.SHOW_LEVELER] ?: true,
                 locationTagging = preferences[PreferencesKeys.LOCATION_TAGGING] ?: false,
                 timer = enumOr(preferences[PreferencesKeys.TIMER], TimerMode.OFF),
-                lightMode = enumOr(preferences[PreferencesKeys.LIGHT_MODE], LightMode.NONE).let {
+                // Never set (or unreadable): Auto Night, the default.
+                lightMode = preferences[PreferencesKeys.LIGHT_MODE].let { stored ->
+                    val mode = enumOr(stored, LightMode.AUTO_NIGHT_SIGHT)
                     // Older builds stored auto flash as AUTO_NIGHT_SIGHT.
-                    if (it == LightMode.AUTO_NIGHT_SIGHT && preferences[PreferencesKeys.LIGHT_MODE_V2] != true) {
+                    if (stored == LightMode.AUTO_NIGHT_SIGHT.name && preferences[PreferencesKeys.LIGHT_MODE_V2] != true) {
                         LightMode.AUTO_FLASH
                     } else {
-                        it
+                        mode
                     }
                 },
                 // The old default AUTO behaved like Off; enumOr maps it (and anything unknown) to OFF.

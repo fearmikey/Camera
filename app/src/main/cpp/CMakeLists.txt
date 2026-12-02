@@ -8,7 +8,9 @@ find_package(OpenCV REQUIRED CONFIG)
 
 add_library(panorama_engine SHARED
         PanoramaEngine.cpp
+        PortraitDepthNet.cpp
         PortraitEngine.cpp
+        PortraitSegNet.cpp
         panorama_jni.cpp
         vision_jni.cpp)
 
@@ -17,6 +19,14 @@ target_link_libraries(panorama_engine
         android
         log
         jnigraphics)
+
+# Debug builds of the app get optimized native code too (after the toolchain's -O0, so it
+# wins): the per-pixel loops here are several times slower without it, which made the debug
+# app's Portrait, Night and Panorama timings say little about a release. Release builds
+# already compile with -O2 and are not affected.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(panorama_engine PRIVATE -O2)
+endif()
 
 # Reproducible builds (F-Droid verifies its build against the signed GitHub release APK):
 # the library must not depend on where the repo, the Gradle cache or the NDK live.

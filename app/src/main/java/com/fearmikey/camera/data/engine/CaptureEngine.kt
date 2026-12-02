@@ -8,6 +8,7 @@ import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import androidx.camera.core.MeteringPoint
 import com.fearmikey.camera.domain.model.CameraMode
+import com.fearmikey.camera.domain.model.CaptureStage
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.UserPreferences
@@ -56,13 +57,29 @@ interface CaptureEngine {
     fun setProMode(enabled: Boolean)
     fun setZoom(ratio: Float)
     /**
-     * Tap-to-focus/meter at a normalized (0..1) viewfinder position. The lock holds until
-     * [cancelFocus], another tap, or a rebind.
+     * Focuses and meters at a normalized (0..1) viewfinder position and holds both there until
+     * [cancelFocus], another call, or a restart of the camera session
+     * ([setOnFocusReleasedListener]).
+     *
+     * [onComplete] (main thread) reports whether the lens locked on the spot; cameras without
+     * autofocus report true. After a failed scan the spot is still metered but the lens goes
+     * back to continuous autofocus. A request replaced by a newer one reports nothing.
+     *
+     * [lock] is the long-press AE/AF lock: once focused, exposure is frozen too as soon as it
+     * has settled on the spot, so the picture can be recomposed. Camera2 captures (Night, HDR,
+     * RAW) then reuse the locked lens position instead of focusing on the spot again.
      */
-    fun focusAt(x: Float, y: Float, onComplete: (Boolean) -> Unit = {})
+    fun focusAt(x: Float, y: Float, lock: Boolean = false, onComplete: (Boolean) -> Unit = {})
 
-    /** Drops a tap-focus lock and returns to continuous autofocus. */
+    /** Drops what [focusAt] holds: back to continuous autofocus and normal metering. */
     fun cancelFocus()
+
+    /**
+     * Called (main thread) when the engine itself dropped what [focusAt] held because the
+     * camera session restarted (a settings rebind, or the camera coming back from a Camera2
+     * capture or recording).
+     */
+    fun setOnFocusReleasedListener(listener: () -> Unit)
 
     /**
      * Width / height of the visible viewfinder (portrait UI). Photos are cropped to what it
@@ -104,6 +121,20 @@ interface CaptureEngine {
     fun setOnCaptureProgressListener(listener: (Float) -> Unit)
 
     /**
+     * Stages (main thread) of a capture whose pipeline has CapturePipeline.showsHoldStillUi
+     * (Night / Auto Night): metering, exposing with the estimated time left (re-reported as
+     * frames arrive), then processing. Other captures report nothing.
+     */
+    fun setOnCaptureStageListener(listener: (CaptureStage) -> Unit)
+
+    /**
+     * Ends the frame burst of the running multi-frame capture now and merges what it has (a
+     * few frames at least); the photo still arrives through [capturePhoto]'s callbacks. Does
+     * nothing when no such capture is running or it is already merging.
+     */
+    fun finishCaptureEarly()
+
+    /**
      * Live QR/barcode scanning updates (main thread) while scanning is active (PHOTO mode and
      * prefs.scanQrCodes); [CodeScanFrame.EMPTY] when scanning stops.
      */
@@ -114,6 +145,14 @@ interface CaptureEngine {
      * [PortraitFaceFrame.EMPTY] whenever the camera rebinds.
      */
     fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit)
+
+    /**
+     * Called (main thread) when the capture in progress no longer needs the camera or the
+     * shutter: its photo is finished in the background and still arrives through
+     * [capturePhoto]'s onSuccess/onError. Portrait hands off once the frame is in memory, so the
+     * next shot can be taken while the last one is blurred and saved.
+     */
+    fun setOnCaptureHandedOffListener(listener: () -> Unit)
 
     fun unbind()
 }

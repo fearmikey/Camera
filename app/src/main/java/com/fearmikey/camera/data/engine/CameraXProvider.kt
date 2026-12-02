@@ -33,6 +33,7 @@ import com.fearmikey.camera.data.engine.processing.ImageProcessor
 import com.fearmikey.camera.data.engine.processing.PanoramaFrameAnalyzer
 import com.fearmikey.camera.data.engine.processing.PanoramaSession
 import com.fearmikey.camera.data.engine.processing.PanoramaTooShortException
+import com.fearmikey.camera.data.engine.processing.PortraitSegmenter
 import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
@@ -49,9 +50,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 import com.fearmikey.camera.domain.model.AspectRatio as DomainAspectRatio
 
@@ -68,6 +72,8 @@ class CameraXProvider(
     private var activeRecording: Recording? = null
     private var imageAnalysis: ImageAnalysis? = null
     private var gestureAnalyzer: GestureAnalyzer? = null
+    /** The bound Portrait viewfinder analyzer (it owns threads: close it when replaced). */
+    private var portraitAnalyzer: PortraitFaceAnalyzer? = null
     private var gestureTriggerEnabled: Boolean = false
     private var gestureListener: ((GestureResult) -> Unit)? = null
     private var panoramaProgressListener: ((PanoramaProgress) -> Unit)? = null
@@ -75,6 +81,31 @@ class CameraXProvider(
     private var lowLightListener: ((Boolean) -> Unit)? = null
     private var codeScanListener: ((CodeScanFrame) -> Unit)? = null
     private var portraitFacesListener: ((PortraitFaceFrame) -> Unit)? = null
+    private var captureHandedOffListener: (() -> Unit)? = null
+    private var focusReleasedListener: (() -> Unit)? = null
+
+    /**
+     * Counts focusAt, cancelFocus and session restarts: the result of an older focus request is
+     * dropped. Written on the main thread, read by the preview capture callback (camera thread).
+     */
+    @Volatile private var focusRequest = 0
+    /** A tap or long-press holds focus/metering on a spot (until cancelFocus or a session restart). */
+    private var focusHeld = false
+    /** Long-press lock is on. Read by the preview capture callback, which tracks the lens for it. */
+    @Volatile private var focusPinned = false
+    /** Long-press lock: lens position (diopters) from the latest preview frame; null until one arrives. */
+    @Volatile private var pinnedFocusDistance: Float? = null
+    /** Long-press lock: exposure is frozen once AE has settled on the spot. Camera thread reads it. */
+    @Volatile private var aeLockPending = false
+    /** Converged preview frames in a row while [aeLockPending]. Camera thread only. */
+    private var aeSettledFrames = 0
+    /** Exposure is frozen (CONTROL_AE_LOCK, applyProConfigLive). Main thread. */
+    private var aeLocked = false
+    private var aeLockTimeout: Job? = null
+
+    /** Portraits are blurred and saved one at a time, off the capture path. */
+    private val portraitQueue = Mutex()
+    private val pendingPortraits = AtomicInteger(0)
     @Volatile private var isLowLight = false
     private var lowLightFrameCounter = 0
     private var lowLightPending = 0
@@ -277,19 +308,34 @@ class CameraXProvider(
         val wantPortraitFaces = spec.portraitFaces
         // A new analyzer starts with an empty "recent codes" set, so clear the UI too.
         codeScanListener?.let { l -> mainExecutor.execute { l(CodeScanFrame.EMPTY) } }
+        // The old Portrait analyzer has its own threads: stop them before clearing the UI, so
+        // a frame still in the works cannot reappear after the clear.
+        portraitAnalyzer?.close()
+        portraitAnalyzer = null
         portraitFacesListener?.let { l -> mainExecutor.execute { l(PortraitFaceFrame.EMPTY) } }
         if (wantGesture || wantCodes || wantPortraitFaces) {
             gestureAnalyzer?.close()
             val gesture = if (wantGesture) {
-                GestureAnalyzer(deviceRotation = ::gestureDeviceRotation) { result -> gestureListener?.invoke(result) }
+                GestureAnalyzer(deviceRotation = ::analysisDeviceRotation) { result -> gestureListener?.invoke(result) }
             } else null
             gestureAnalyzer = gesture
             val codes = if (wantCodes) CodeScanAnalyzer { frame ->
                 mainExecutor.execute { codeScanListener?.invoke(frame) }
             } else null
-            val portraitFaces = if (wantPortraitFaces) PortraitFaceAnalyzer { frame ->
+            val portraitFaces = if (wantPortraitFaces) PortraitFaceAnalyzer(
+                deviceRotation = ::analysisDeviceRotation,
+                // Live blur preview with the capture's own network and the current aperture.
+                prepareBlur = { processor.preparePortrait() },
+                blurStrength = { PortraitAperture.blurStrength(currentPrefs.portraitAperture) },
+                // The depth network, about once a second, grades it by distance like the photo.
+                prepareDepth = { processor.preparePortraitDepth() },
+                performanceHints = context.getSystemService(android.os.PerformanceHintManager::class.java),
+                // A photo being blurred needs the cores (and OpenCV's worker threads) more.
+                paused = { pendingPortraits.get() > 0 },
+            ) { frame ->
                 mainExecutor.execute { portraitFacesListener?.invoke(frame) }
             } else null
+            portraitAnalyzer = portraitFaces
             val analyzer = FrameAnalysisRouter(gesture, codes, portraitFaces)
             // QR codes and barcodes need the pixels; so does the palm timer for people a few
             // meters away (it only processes crops around the face, so the cost stays low).
@@ -408,7 +454,12 @@ class CameraXProvider(
         boundUseCases = useCases.toList()
         // Runs on the main thread: a slow bind is UI jank (e.g. restoring after a Camera2 recording).
         Log.i(TAG, "bindUseCases: ${android.os.SystemClock.elapsedRealtime() - bindStartMs} ms on the main thread")
+        // The session restarted: what a tap or long-press held does not carry over (and a frozen
+        // exposure must not be re-applied to a session that hasn't metered yet).
+        val hadFocusHold = focusHeld
+        resetFocusHold()
         camera?.let { cam ->
+            if (hadFocusHold) cam.cameraControl.cancelFocusAndMetering()
             applyProConfigLive()
             if (zoomRatio != 1f) cam.cameraControl.setZoomRatio(zoomRatio)
             if (exposureIndex != 0) {
@@ -417,6 +468,7 @@ class CameraXProvider(
             }
             cameraReadyListener?.invoke()
         }
+        if (hadFocusHold) focusReleasedListener?.invoke()
     }
 
     /** Macro AF and Portrait face-priority 3A via Camera2 interop (build-time options). */
@@ -449,7 +501,8 @@ class CameraXProvider(
 
     /**
      * Applies live request options without rebinding: manual controls (so sliders update the
-     * preview smoothly), the panorama AE/AWB lock, and in video modes stabilization and the
+     * preview smoothly), the panorama AE/AWB lock, the long-press lock's frozen exposure
+     * ([aeLocked]), and in video modes stabilization and the
      * requested frame rate (so switching between photo/video modes keeps the bound Preview).
      * Camera2CameraControl replaces the whole set each call, so everything is rebuilt here.
      */
@@ -479,6 +532,11 @@ class CameraXProvider(
             // Constant exposure and color across the sweep avoids visible bands at seams.
             builder.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.CONTROL_AE_LOCK, true)
             builder.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.CONTROL_AWB_LOCK, true)
+        }
+        if (aeLocked) {
+            // Long-press AE/AF lock: exposure stays as metered on the spot while the picture is
+            // recomposed. The brightness slider (exposure compensation) still applies on top.
+            builder.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.CONTROL_AE_LOCK, true)
         }
         if (isProMode) {
             val cfg = currentProConfig
@@ -894,10 +952,11 @@ class CameraXProvider(
 
     /**
      * Extra clockwise rotation that turns the (portrait-upright) analysis frame upright in the
-     * world when the phone is held sideways. Same relation CameraX uses for target rotations:
-     * back camera -surface degrees, front camera +surface degrees.
+     * world when the phone is held sideways (the analysis stream keeps the portrait UI's
+     * rotation; the palm timer and Portrait's face tracking need people upright). Same relation
+     * CameraX uses for target rotations: back camera -surface degrees, front camera +surface degrees.
      */
-    private fun gestureDeviceRotation(): Int {
+    private fun analysisDeviceRotation(): Int {
         val degrees = when (targetRotation) {
             Surface.ROTATION_90 -> 90
             Surface.ROTATION_180 -> 180
@@ -919,12 +978,18 @@ class CameraXProvider(
         cameraReadyListener = listener
     }
 
+    override fun setOnFocusReleasedListener(listener: () -> Unit) {
+        focusReleasedListener = listener
+    }
+
     override fun setOnLowLightListener(listener: (Boolean) -> Unit) {
         lowLightListener = listener
     }
 
     // CameraX captures are single-frame (multi-frame pipelines run in Camera2Provider).
     override fun setOnCaptureProgressListener(listener: (Float) -> Unit) = Unit
+    override fun setOnCaptureStageListener(listener: (com.fearmikey.camera.domain.model.CaptureStage) -> Unit) = Unit
+    override fun finishCaptureEarly() = Unit
 
     override fun setOnCodeScanListener(listener: (CodeScanFrame) -> Unit) {
         codeScanListener = listener
@@ -932,6 +997,10 @@ class CameraXProvider(
 
     override fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit) {
         portraitFacesListener = listener
+    }
+
+    override fun setOnCaptureHandedOffListener(listener: () -> Unit) {
+        captureHandedOffListener = listener
     }
 
     /** Whether the selected camera offers the FACE_PRIORITY scene mode (cached per selector). */
@@ -959,20 +1028,18 @@ class CameraXProvider(
     private val facePriorityCache = HashMap<CameraSelector, Boolean>()
 
     /**
-     * Preview capture results drive the low-light state (Night chip and Auto Night). The
-     * callback is attached for the rear camera (independent of the mode, so the Preview can be
-     * kept across mode switches) and only evaluates frames while in PHOTO. A change needs two
-     * agreeing evaluations in a row, so AE settling after a rebind doesn't flip it.
+     * Preview capture results drive the long-press focus lock ([trackPinnedFocus], every
+     * camera) and the low-light state (Night chip and Auto Night). Low light is evaluated for
+     * the rear camera ([monitor], independent of the mode, so the Preview can be kept across
+     * mode switches) and only while in PHOTO. A change needs two agreeing evaluations in a row,
+     * so AE settling after a rebind doesn't flip it.
      */
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
     private fun attachSceneMonitor(builder: Preview.Builder, monitor: Boolean) {
         val extender = Camera2Interop.Extender(builder)
-        if (!monitor) {
-            if (isLowLight) {
-                isLowLight = false
-                mainExecutor.execute { lowLightListener?.invoke(false) }
-            }
-            return
+        if (!monitor && isLowLight) {
+            isLowLight = false
+            mainExecutor.execute { lowLightListener?.invoke(false) }
         }
         extender.setSessionCaptureCallback(object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
@@ -980,7 +1047,8 @@ class CameraXProvider(
                 request: android.hardware.camera2.CaptureRequest,
                 result: android.hardware.camera2.TotalCaptureResult
             ) {
-                if (currentMode != CameraMode.PHOTO) return
+                trackPinnedFocus(result)
+                if (!monitor || currentMode != CameraMode.PHOTO) return
                 if (++lowLightFrameCounter % 15 != 0) return
                 val exposure = result[android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME] ?: return
                 val iso = result[android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY] ?: return
@@ -1033,7 +1101,7 @@ class CameraXProvider(
         cam.cameraControl.setExposureCompensationIndex(index.coerceIn(range.lower, range.upper))
     }
 
-    override fun focusAt(x: Float, y: Float, onComplete: (Boolean) -> Unit) {
+    override fun focusAt(x: Float, y: Float, lock: Boolean, onComplete: (Boolean) -> Unit) {
         val camera = camera ?: return
 
         // The viewfinder maps normalized coordinates through PreviewView's factory (handles
@@ -1043,8 +1111,17 @@ class CameraXProvider(
         val point = meteringPointProvider?.invoke(x, y, size)
             ?: SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(x, y, size)
 
+        // Replaces whatever was held, including a long-press lock's frozen exposure.
+        resetFocusHold()
+        val request = focusRequest
+        focusHeld = true
+
+        // Fixed-focus cameras (most selfie cameras) only meter the spot: there is no scan to fail.
+        val hasAutofocus = camera.cameraInfo.isFocusMeteringSupported(
+            FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF).build()
+        )
         // AF and AE on the tapped spot (a dark subject is exposed for, which also gives AF
-        // more contrast). The lock holds until the phone moves (CameraViewModel) or a new tap.
+        // more contrast). Held until the phone moves (CameraViewModel), a new tap or cancelFocus.
         val action = FocusMeteringAction.Builder(
             point,
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
@@ -1054,15 +1131,114 @@ class CameraXProvider(
 
         val future = camera.cameraControl.startFocusAndMetering(action)
         future.addListener({
-            try {
-                onComplete(future.get().isFocusSuccessful)
+            // Replaced by a newer tap, cancelled or the session restarted: CameraX fails the old
+            // future, which must not be reported as a failed scan of the new request.
+            if (request != focusRequest) return@addListener
+            val focused = !hasAutofocus || try {
+                future.get().isFocusSuccessful
             } catch (e: Exception) {
-                onComplete(false)
+                false
             }
+            if (!focused) {
+                meterOnly(camera, point)
+            } else if (lock) {
+                pinFocus(request)
+            }
+            onComplete(focused)
         }, mainExecutor)
     }
 
+    /**
+     * After a failed scan AUTO mode would leave the lens wherever the scan gave up (a blurry
+     * viewfinder until the next tap): keep exposure on the spot and hand the lens back to
+     * continuous autofocus. Tapping the sky to expose for it ends up here.
+     */
+    private fun meterOnly(camera: Camera, point: androidx.camera.core.MeteringPoint) {
+        if (camera !== this.camera) return
+        val action = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB
+        )
+            .disableAutoCancel()
+            .build()
+        if (camera.cameraInfo.isFocusMeteringSupported(action)) {
+            camera.cameraControl.startFocusAndMetering(action)
+        } else {
+            camera.cameraControl.cancelFocusAndMetering()
+        }
+    }
+
+    /**
+     * Long-press lock, once the lens has locked: the preview capture callback now tracks the
+     * lens position and freezes exposure when AE has settled on the spot (or after
+     * [AE_SETTLE_TIMEOUT_MS], e.g. a flickering scene that never reports converged).
+     */
+    private fun pinFocus(request: Int) {
+        pinnedFocusDistance = null
+        focusPinned = true
+        aeLockPending = true
+        aeLockTimeout = scope.launch {
+            delay(AE_SETTLE_TIMEOUT_MS)
+            lockExposure(request)
+        }
+    }
+
+    /** Camera thread, every preview frame. */
+    private fun trackPinnedFocus(result: android.hardware.camera2.TotalCaptureResult) {
+        if (!focusPinned) {
+            aeSettledFrames = 0
+            return
+        }
+        result[android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE]?.let { pinnedFocusDistance = it }
+        if (!aeLockPending) return
+        val ae = result[android.hardware.camera2.CaptureResult.CONTROL_AE_STATE]
+        val settled = ae == null ||
+            ae == android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            ae == android.hardware.camera2.CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+        // A few frames in a row: the first one can still report the exposure from before the tap.
+        aeSettledFrames = if (settled) aeSettledFrames + 1 else 0
+        if (aeSettledFrames >= AE_SETTLED_FRAMES) {
+            aeLockPending = false
+            val request = focusRequest
+            mainExecutor.execute { lockExposure(request) }
+        }
+    }
+
+    private fun lockExposure(request: Int) {
+        if (request != focusRequest || !focusPinned || aeLocked) return
+        aeLockPending = false
+        aeLockTimeout?.cancel()
+        aeLockTimeout = null
+        aeLocked = true
+        applyProConfigLive()
+    }
+
+    /**
+     * Lens position (diopters) of an active long-press lock, for captures that leave CameraX
+     * (HybridCaptureEngine hands it to Camera2Provider); null without a lock.
+     */
+    fun lockedFocusDistance(): Float? = if (focusPinned) pinnedFocusDistance else null
+
+    /**
+     * Forgets what a tap or long-press held, drops its pending result and unfreezes exposure.
+     * CameraX's own focus/metering state is the caller's business.
+     */
+    private fun resetFocusHold() {
+        focusRequest++
+        focusHeld = false
+        focusPinned = false
+        pinnedFocusDistance = null
+        aeLockPending = false
+        aeLockTimeout?.cancel()
+        aeLockTimeout = null
+        if (aeLocked) {
+            aeLocked = false
+            applyProConfigLive()
+        }
+    }
+
     override fun cancelFocus() {
+        resetFocusHold()
         camera?.cameraControl?.cancelFocusAndMetering()
     }
 
@@ -1112,6 +1288,8 @@ class CameraXProvider(
         boundSpec = null
         boundPreview = null
         boundUseCases = emptyList()
+        portraitAnalyzer?.close()
+        portraitAnalyzer = null
         cancelPanorama()
     }
 
@@ -1200,13 +1378,52 @@ class CameraXProvider(
         val location = locationProvider()
         val strength = PortraitAperture.blurStrength(currentPrefs.portraitAperture)
         val keepOriginal = currentPrefs.portraitKeepOriginal
+        // How the viewfinder's live blur was keeping up when the shutter was pressed.
+        val liveBlurTiming = portraitAnalyzer?.timingNote
         captureUprightBitmap(onBitmap = { bitmap ->
-            // The original goes first so the blurred shot is the newest (thumbnail) item.
-            if (keepOriginal) mediaSaver.saveJpeg(bitmap, "PORTRAIT_ORIGINAL", location)
-            val portrait = processor.processPortrait(bitmap, strength)
-            val uri = mediaSaver.saveJpeg(portrait, "PORTRAIT", location)
-            if (portrait !== bitmap) bitmap.recycle()
-            portrait.recycle()
+            // The frame is in memory, so the camera and the shutter are free again: the photo is
+            // blurred and saved behind the next shots, one at a time. Each waiting photo holds
+            // its full-size bitmap, so past a couple of them the shutter stays busy instead.
+            val handOff = pendingPortraits.incrementAndGet() <= PORTRAIT_MAX_PENDING
+            // Until it is saved the photo exists only in memory: hold the process, so leaving
+            // the app (or swiping it away) right after the shot doesn't lose it.
+            val appContext = context.applicationContext
+            com.fearmikey.camera.BackgroundSaveService.acquire(appContext)
+            if (handOff) withContext(Dispatchers.Main) { captureHandedOffListener?.invoke() }
+            val uri = try {
+                portraitQueue.withLock {
+                    // Both photos record the faces and strength used (PortraitSegmenter.captureNote),
+                    // so the original can be re-run through the pipeline off the device.
+                    val faces = processor.findPortraitFaces(bitmap)
+                    // The original goes first so the blurred shot is the newest (thumbnail) item.
+                    if (keepOriginal) {
+                        mediaSaver.saveJpeg(
+                            bitmap, "PORTRAIT_ORIGINAL", location,
+                            userComment = PortraitSegmenter.captureNote(faces, strength)
+                        )
+                    }
+                    val started = SystemClock.elapsedRealtime()
+                    val result = processor.processPortrait(bitmap, faces, strength)
+                    val portrait = result.bitmap
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    Log.i(
+                        TAG,
+                        "Portrait: ${faces.size} face(s), ${result.segmentation.tag} mask, " +
+                            "${if (result.graded) "graded" else "uniform"} blur, " +
+                            "${bitmap.width}x${bitmap.height}, $elapsed ms"
+                    )
+                    val saved = mediaSaver.saveJpeg(
+                        portrait, "PORTRAIT", location,
+                        userComment = PortraitSegmenter.captureNote(faces, strength, elapsed, result, liveBlurTiming)
+                    )
+                    if (portrait !== bitmap) bitmap.recycle()
+                    portrait.recycle()
+                    saved
+                }
+            } finally {
+                pendingPortraits.decrementAndGet()
+                com.fearmikey.camera.BackgroundSaveService.release(appContext)
+            }
             withContext(Dispatchers.Main) {
                 if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save portrait"))
             }
@@ -1259,6 +1476,10 @@ class CameraXProvider(
         // Tap-to-focus region as a fraction of the frame: small enough to pick a subject
         // (not the background behind it), big enough to hold some texture.
         const val TAP_METERING_SIZE = 0.1f
+        /** Long-press lock: converged preview frames in a row before exposure is frozen. */
+        const val AE_SETTLED_FRAMES = 4
+        /** Long-press lock: exposure is frozen after this long even if AE never reports converged. */
+        const val AE_SETTLE_TIMEOUT_MS = 1500L
         // Panorama analysis stream (4:3). The stitched height is the long side.
         const val PANO_ANALYSIS_W = 1600
         const val PANO_ANALYSIS_H = 1200
@@ -1270,6 +1491,8 @@ class CameraXProvider(
         // Portrait works on <= ~12.6MP: full-sensor (e.g. 50MP) bitmaps would cost ~200MB each
         // and the segmentation/blur run at fixed working sizes anyway.
         const val PORTRAIT_MAX_PIXELS = 12_600_000L
+        // Portraits that may be waiting or in work behind the shutter (see capturePortrait).
+        const val PORTRAIT_MAX_PENDING = 2
         // Crop ratios are passed to CameraX as integer Rationals: long side x 1000 / 1000.
         const val CROP_RATIO_SCALE = 1000
     }

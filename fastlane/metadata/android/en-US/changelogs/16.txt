@@ -1,0 +1,5 @@
+• Portrait: on-device person segmentation, blur graded by distance, live blur preview, works for pets and objects, shutter free right after the shot
+• Tap to focus holds until you turn away; long-press for AE/AF lock
+• Night: live viewfinder with "Hold still", aim guide, countdown and a stop button to finish early
+• Panorama guide line is a level
+• New installs start with Auto Night and framing hints on

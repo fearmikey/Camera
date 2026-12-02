@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.6] - 2026-12-01
+
+### Added
+- Portrait finds people with an on-device person-segmentation network (PP-HumanSeg, run with OpenCV) instead of color matching alone, so hair, shoulders, raised hands and people whose clothes match the background are cut out far more reliably. The previous method remains as the fallback.
+- Portrait blur is graded by distance, using an on-device depth estimate (MiDaS small): things close to the subject are blurred a little, things far behind a lot, as a real lens would.
+- Portrait works without a face: a pet, an object or a person seen from behind is picked out by its distance.
+- Portrait shows a live preview of the background blur in the viewfinder. It steps aside while the picture is moving and fades back in once it is steady.
+- Tap to focus holds: the spot stays in focus and metered, shown by a small marker, until you turn the camera away, tap elsewhere or switch mode. If nothing sharp is found there, the spot is still used for exposure and autofocus carries on.
+- AE/AF lock: long-press the viewfinder to lock focus and exposure, then recompose. Tap the "AE/AF lock" label or anywhere else to release it. Night, HDR and RAW shots keep the locked focus distance.
+- Night captures keep the viewfinder live instead of dimming the screen: a "Hold still" prompt, an aim guide that shows how far the camera has drifted, a countdown dial with the seconds left, and a stop button on the shutter that finishes early with the frames taken so far.
+- Panorama's guide line is now a level: it follows the real horizon and turns yellow when the phone is straight.
+- The two Portrait models ship inside the app (Apache-2.0 and MIT licensed; sources, checksums and license texts are in the APK and in `app/src/main/assets/models/NOTICE.txt`) and run on the device with OpenCV; there is no separate ML runtime and the app still has no network access. Each APK is about 73 MB larger.
+
+### Improved
+- Portrait frees the shutter right after the shot; the photo is blurred and saved in the background, also if you leave the app meanwhile (the app now declares the foreground-service permission for this and nothing else). Up to two photos can be waiting before the shutter pauses.
+- Portrait face brackets and the "move closer" hint also work with the phone held sideways.
+- A tap on the viewfinder focuses immediately instead of after a short wait for a possible double tap.
+- New installs start with Auto Night and the framing hints (levels) switched on. Existing settings are kept.
+- During a Night, HDR or Long exposure capture the mode row, camera flip and gallery buttons are locked, and Back no longer interrupts it. Back also cancels a running timer and closes the manual controls first.
+- Settings: the "Buy me a coffee" card sits above the About section.
+
 ## [1.2.5] - 2026-11-25
 
 ### Fixed

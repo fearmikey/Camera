@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
@@ -37,15 +38,20 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.fearmikey.camera.domain.model.PanoramaHint
 import com.fearmikey.camera.domain.model.PanoramaProgress
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val GuideYellow = Color(0xFFF6C344)
 
+/** Within this many degrees the guide's horizon line snaps straight and turns yellow. */
+private const val HORIZON_TOLERANCE_DEG = 1f
+
 /**
  * Panorama guide drawn inside the viewfinder (centered on it).
  *
- * A hollow target circle with a short yellow horizon line either side and a white arrow on
- * the line pointing the way to pan. While sweeping, a white dot marks where the next frame
+ * A hollow target circle with a short horizon line either side (a leveler: it follows the
+ * real horizon and turns yellow when the phone is level) and a white arrow pointing the way
+ * to pan. While sweeping, a white dot marks where the next frame
  * is taken: move it into the circle and pause briefly; the circle and dot turn yellow while
  * it's lined up. Before the sweep the circle holds a white dot and a hint pill explains it.
  *
@@ -54,6 +60,7 @@ private val GuideYellow = Color(0xFFF6C344)
  * @param showIdleHint show the "tap shutter" pill (hidden while another message is shown).
  * @param pillTop distance of the hint pill from the viewfinder top (keep it clear of the
  *   corner preview).
+ * @param roll device roll in degrees ([LevelState.roll]); read during drawing only.
  */
 @Composable
 fun PanoramaViewfinderGuide(
@@ -62,6 +69,7 @@ fun PanoramaViewfinderGuide(
     showIdleHint: Boolean,
     modifier: Modifier = Modifier,
     pillTop: Dp = 20.dp,
+    roll: () -> Float = { 0f },
 ) {
     val sweep = progress?.takeIf { capturing && !it.isIdlePreview }
     val direction = sweep?.direction ?: 0
@@ -86,9 +94,23 @@ fun PanoramaViewfinderGuide(
             val lineHalf = 52.dp.toPx()
             val lineStroke = 1.5.dp.toPx()
 
-            // Short yellow horizon either side of the target.
-            drawLine(GuideYellow, Offset(c.x - lineHalf, c.y), Offset(c.x - ringR, c.y), lineStroke)
-            drawLine(GuideYellow, Offset(c.x + ringR, c.y), Offset(c.x + lineHalf, c.y), lineStroke)
+            // Short horizon either side of the target: it stays parallel to the real horizon,
+            // white while the phone is tilted, and snaps straight and yellow once level.
+            // Read here (draw phase) so sensor updates don't recompose the guide.
+            val tilt = roll()
+            val frameRotation = when {
+                tilt > -45f && tilt <= 45f -> 0f
+                tilt > 45f && tilt <= 135f -> 90f
+                tilt > 135f || tilt <= -135f -> 180f
+                else -> -90f
+            }
+            val relative = tilt - frameRotation
+            val isLevel = abs(relative) < HORIZON_TOLERANCE_DEG
+            val horizonColor = if (isLevel) GuideYellow else Color.White
+            rotate(degrees = if (isLevel) 0f else -relative, pivot = c) {
+                drawLine(horizonColor, Offset(c.x - lineHalf, c.y), Offset(c.x - ringR, c.y), lineStroke)
+                drawLine(horizonColor, Offset(c.x + ringR, c.y), Offset(c.x + lineHalf, c.y), lineStroke)
+            }
 
             // Arrow(s) on the line, hidden while a dot is lined up.
             if (!aligned) {
@@ -233,6 +255,7 @@ private fun PanoramaGuideSweepingPreview() {
         progress = PanoramaProgress(direction = -1, keyframeDx = -0.05f, targetStep = 0.33f, verticalOffset = 0.02f),
         capturing = true,
         showIdleHint = false,
+        roll = { 5f },
     )
 }
 

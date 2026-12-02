@@ -69,6 +69,17 @@ class CameraViewModel(
     private val _panoramaProgress = MutableStateFlow<PanoramaProgress?>(null)
     val panoramaProgress: StateFlow<PanoramaProgress?> = _panoramaProgress.asStateFlow()
 
+    /**
+     * How far the camera has turned since a hold-still (Night) capture began, in degrees times
+     * the zoom ratio (the same turn moves a zoomed-in picture further; x: + = turned right,
+     * y: + = tilted down); drives the viewfinder's aim reticle. Zero when idle or without a
+     * rotation sensor.
+     */
+    private val _captureMotion = MutableStateFlow(androidx.compose.ui.geometry.Offset.Zero)
+    val captureMotion: StateFlow<androidx.compose.ui.geometry.Offset> = _captureMotion.asStateFlow()
+    /** Device->world rotation matrix when the capture began; null when not tracking. */
+    private var motionAnchor: FloatArray? = null
+
     /** Device attitude for the horizon (landscape) and top-down levelers. */
     private val _levelState = MutableStateFlow(LevelState())
     val levelState: StateFlow<LevelState> = _levelState.asStateFlow()
@@ -102,8 +113,13 @@ class CameraViewModel(
     /** Camera viewing direction in world coordinates (accelerometer fallback: "up"). */
     private val lookDir = FloatArray(3)
     private var hasLookDir = false
-    /** Viewing direction when focus was tapped; moving away from it drops the lock. */
+    /**
+     * Viewing direction when focus was tapped; turning away from it drops the hold. Null without
+     * a hold and under a long-press lock (which stays while the picture is recomposed).
+     */
     private var focusAnchor: FloatArray? = null
+    /** Counts focus requests and releases, so a late scan result can't touch a newer state. */
+    private var focusSeq = 0
     /** Sensor timestamp (ns) since the camera has pointed down, 0 when it isn't. */
     private var faceDownSinceNs = 0L
     
@@ -135,14 +151,39 @@ class CameraViewModel(
         setupGestureTrigger()
         setupPanoramaListener()
         captureEngine.setOnCameraReadyListener { onCameraReady() }
+        // The camera session restarted (settings rebind, back from a Night/HDR/RAW capture):
+        // nothing is held any more, so the ring must not claim it is.
+        captureEngine.setOnFocusReleasedListener { releaseFocus() }
         captureEngine.setOnLowLightListener { dark -> onLowLight(dark) }
         captureEngine.setOnCaptureProgressListener { p ->
             // Ignore stragglers from a capture that already finished or timed out.
             _uiState.update { if (it.isProcessing && p > it.captureProgress) it.copy(captureProgress = p) else it }
         }
+        captureEngine.setOnCaptureStageListener { stage ->
+            _uiState.update {
+                // Once processing (also set locally by finishCaptureEarly) late frame reports are ignored.
+                if (it.isProcessing && it.captureStage?.phase != CapturePhase.PROCESSING) it.copy(captureStage = stage) else it
+            }
+        }
         captureEngine.setOnCodeScanListener { frame -> onCodeScanFrame(frame) }
         captureEngine.setOnPortraitFacesListener { frame -> _portraitFaces.value = frame }
+        captureEngine.setOnCaptureHandedOffListener {
+            // The frame is captured and its photo is finished in the background (Portrait): the
+            // shutter is free again, and the thumbnail shows that something is still coming.
+            if (activeCapture != null) {
+                activeCapture = null
+                _uiState.update {
+                    it.copy(isProcessing = false, capturePipeline = null, captureProgress = 0f, captureStage = null, pendingSaves = it.pendingSaves + 1)
+                }
+            }
+        }
     }
+
+    /**
+     * The capture that holds the shutter ([CameraUiState.isProcessing]); null when idle or once
+     * it was handed off to background processing. Main thread only.
+     */
+    private var activeCapture: Any? = null
 
     private fun onCodeScanFrame(frame: CodeScanFrame) {
         _codeScanFrame.value = frame.takeIf { it.inView.isNotEmpty() }
@@ -345,6 +386,8 @@ class CameraViewModel(
         sensorManager?.unregisterListener(this)
         if (_uiState.value.isRecording) stopVideo()
         cancelTimer()
+        // The camera closes in the background and reopens on continuous autofocus.
+        releaseFocus()
     }
 
     private fun observePreferences() {
@@ -471,25 +514,36 @@ class CameraViewModel(
     private var lastPhotoMode = CameraMode.PHOTO
 
     /**
-     * System Back: from a video mode, back to the photo mode you came from; from any other photo
-     * mode, back to Photo. The UI only routes Back here when [handlesBack]; otherwise it leaves.
+     * System Back steps out of whatever is open or running before it leaves the camera, one
+     * thing per press: a timer countdown is canceled, the manual controls close, a recording
+     * stops (and is saved), a panorama sweep finishes (and is stitched), and a slow capture (the
+     * ones with the full-screen progress) swallows the press. Then: from a video mode, back to
+     * the photo mode you came from; from any other photo mode, back to Photo. The UI only routes
+     * Back here when [handlesBack]; otherwise it leaves.
      */
     fun onBack() {
         val state = _uiState.value
-        if (state.captureType == CaptureType.VIDEO) {
-            switchCaptureType(CaptureType.PHOTO, lastPhotoMode)
-        } else {
-            setMode(CameraMode.PHOTO)
+        when {
+            state.timerCountdown != null -> cancelTimer()
+            state.isProMode -> setProModeEnabled(false)
+            state.isRecording -> stopVideo()
+            state.isPanoramaCapturing -> stopPanoramaCapture()
+            // Leaving or switching modes now would lose the shot being captured or merged.
+            state.isSlowCapture -> Unit
+            state.captureType == CaptureType.VIDEO -> switchCaptureType(CaptureType.PHOTO, lastPhotoMode)
+            else -> setMode(CameraMode.PHOTO)
         }
     }
 
-    /** Back switches modes (see [onBack]) rather than leaving: not in Photo, and nothing running. */
+    /** Back has something to do here (see [onBack]); false only when idle in Photo, where it leaves. */
     fun handlesBack(state: CameraUiState): Boolean =
-        state.currentMode != CameraMode.PHOTO && !state.isRecording && !state.isPanoramaCapturing && !state.isProcessing
+        state.timerCountdown != null || state.isProMode || state.isRecording || state.isPanoramaCapturing ||
+            state.isSlowCapture || state.currentMode != CameraMode.PHOTO
 
     private fun switchCaptureType(type: CaptureType, nextMode: CameraMode) {
         val state = _uiState.value
-        if (state.isRecording || state.isPanoramaCapturing) return
+        // A slow capture has taken the camera from CameraX; a mode change would rebind under it.
+        if (state.isRecording || state.isPanoramaCapturing || state.isSlowCapture) return
         if (state.captureType == type && state.currentMode == nextMode) return
         if (nextMode in CameraModes.photo) lastPhotoMode = nextMode
         _uiState.update {
@@ -506,7 +560,7 @@ class CameraViewModel(
     }
 
     fun setMode(mode: CameraMode) {
-        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing) return
+        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing || _uiState.value.isSlowCapture) return
         val previous = _uiState.value.currentMode
         if (mode == previous) return
         if (mode in CameraModes.photo) lastPhotoMode = mode
@@ -530,12 +584,7 @@ class CameraViewModel(
             _uiState.update { it.copy(exposureIndex = 0) }
             captureEngine.setExposureCompensation(0)
         }
-        if (_focusState.value != null || focusAnchor != null) {
-            focusJob?.cancel()
-            focusAnchor = null
-            _focusState.value = null
-            captureEngine.cancelFocus()
-        }
+        releaseFocus()
         if (_uiState.value.isProMode) setProModeEnabled(false)
         clearGestureOverlay()
         showFrontCameraHint()
@@ -666,12 +715,24 @@ class CameraViewModel(
         // One capture at a time (shutter, volume key, palm timer).
         if (_uiState.value.isProcessing) return
         // Snapshot the pipeline now: the scene state may change while the burst runs.
-        _uiState.update { it.copy(isProcessing = true, capturePipeline = it.modeCaps.pipeline, captureProgress = 0f) }
+        _uiState.update { it.copy(isProcessing = true, capturePipeline = it.modeCaps.pipeline, captureProgress = 0f, captureStage = null) }
+        val capture = Any()
+        activeCapture = capture
+        // True when this capture still holds the shutter; false when it was handed off (the
+        // shutter state may belong to a later capture by now, so only the pending count changes).
+        fun finishHoldingShutter(): Boolean = (activeCapture === capture).also { if (it) activeCapture = null }
         captureEngine.playShutterSound()
         captureEngine.capturePhoto(
             onSuccess = { uriString ->
                 val uri = uriString.toUri()
-                _uiState.update { it.copy(lastCapturedUri = uri, isProcessing = false, capturePipeline = null, captureProgress = 0f) }
+                val heldShutter = finishHoldingShutter()
+                _uiState.update {
+                    if (heldShutter) {
+                        it.copy(lastCapturedUri = uri, isProcessing = false, capturePipeline = null, captureProgress = 0f, captureStage = null)
+                    } else {
+                        it.copy(lastCapturedUri = uri, pendingSaves = (it.pendingSaves - 1).coerceAtLeast(0))
+                    }
+                }
                 // Delay refresh to allow MediaStore to index the new file
                 viewModelScope.launch {
                     delay(500.milliseconds)
@@ -680,7 +741,14 @@ class CameraViewModel(
             },
             onError = { error ->
                 android.util.Log.e("CameraViewModel", "Capture failed", error)
-                _uiState.update { it.copy(isProcessing = false, capturePipeline = null, captureProgress = 0f) }
+                val heldShutter = finishHoldingShutter()
+                _uiState.update {
+                    if (heldShutter) {
+                        it.copy(isProcessing = false, capturePipeline = null, captureProgress = 0f, captureStage = null)
+                    } else {
+                        it.copy(pendingSaves = (it.pendingSaves - 1).coerceAtLeast(0))
+                    }
+                }
                 showMessage("Capture failed")
             }
         )
@@ -755,9 +823,20 @@ class CameraViewModel(
             } else {
                 startVideo()
             }
+        } else if (state.isHoldStillCapture) {
+            // The shutter is a stop button during a Night capture.
+            finishCaptureEarly()
         } else {
             takePicture()
         }
+    }
+
+    /** Stop button of a Night capture: end the burst now and merge the frames it has. */
+    private fun finishCaptureEarly() {
+        if (!_uiState.value.canFinishCaptureEarly) return
+        // Shown as processing at once; the engine may still take a frame or two first.
+        _uiState.update { it.copy(captureStage = CaptureStage(CapturePhase.PROCESSING)) }
+        captureEngine.finishCaptureEarly()
     }
 
     fun startVideo() {
@@ -1079,11 +1158,18 @@ class CameraViewModel(
         captureEngine.updateManualConfig(config)
     }
 
+    /**
+     * The full-size ring and its brightness slider stay for a few seconds (restarted while the
+     * slider is used); then the ring shrinks to a marker for as long as the hold lasts.
+     */
     private fun scheduleFocusDismiss() {
         focusJob?.cancel()
         focusJob = viewModelScope.launch {
-            delay(4000)
-            _focusState.value = null
+            delay(FOCUS_RING_MS)
+            _focusState.update { it?.copy(isExpanded = false) }
+            // Still no answer from the camera (CameraX gives up a scan after 5 s): nothing is held.
+            delay(FOCUS_SCAN_TIMEOUT_MS - FOCUS_RING_MS)
+            if (_focusState.value?.status == FocusStatus.SCANNING) releaseFocus()
         }
     }
 
@@ -1092,25 +1178,67 @@ class CameraViewModel(
         captureEngine.setViewfinderAspectRatio(widthOverHeight)
     }
 
+    /**
+     * Tap on the viewfinder (normalized position): focus and meter there, and hold both until
+     * the camera turns away (releaseFocusIfMoved), another tap, or a mode/camera switch.
+     */
     fun focusAt(x: Float, y: Float) {
-        val offset = androidx.compose.ui.geometry.Offset(x, y)
-        _focusState.value = FocusState(offset, isLocked = false)
-        // The lock holds until the camera turns away from this direction (see onSensorChanged).
-        focusAnchor = if (hasLookDir) lookDir.copyOf() else null
+        // On the ring of a long-press lock a tap brings the brightness slider back; the lock stays.
+        val held = _focusState.value
+        if (held != null && held.isPinned && FocusPolicy.isOnRing(x, y, held.point.x, held.point.y)) {
+            _focusState.value = held.copy(isExpanded = true)
+            scheduleFocusDismiss()
+            return
+        }
+        startFocus(x, y, pin = false)
+    }
+
+    /**
+     * Long-press on the viewfinder: AE/AF lock. Focus and exposure stay as they are on that
+     * spot while the picture is recomposed ([FocusState.isPinned]), until [releaseFocus],
+     * another tap or a mode/camera switch.
+     */
+    fun lockFocusAt(x: Float, y: Float) = startFocus(x, y, pin = true)
+
+    private fun startFocus(x: Float, y: Float, pin: Boolean) {
+        val state = _uiState.value
+        // While a Camera2 capture or recording has the camera, the viewfinder can't focus.
+        val camera2Busy = (state.isProcessing && state.capturePipeline?.usesCamera2 == true) ||
+            (state.isRecording && CameraModes.isCamera2Video(state.currentMode))
+        if (camera2Busy) return
+
+        val request = ++focusSeq
+        _focusState.value = FocusState(androidx.compose.ui.geometry.Offset(x, y), isPinned = pin)
+        // A tap's hold ends when the camera turns away from this direction (see onSensorChanged).
+        focusAnchor = if (!pin && hasLookDir) lookDir.copyOf() else null
         // A new tap starts from neutral brightness, as on most camera apps.
-        if (_uiState.value.exposureIndex != 0) {
+        if (state.exposureIndex != 0) {
             _uiState.update { it.copy(exposureIndex = 0) }
             captureEngine.setExposureCompensation(0)
         }
-        
-        captureEngine.focusAt(x, y) { success ->
-            if (success) {
-                _focusState.update { 
-                    it?.copy(isLocked = true)
-                }
+
+        captureEngine.focusAt(x, y, lock = pin) { focused ->
+            if (request != focusSeq) return@focusAt
+            if (focused) {
+                _focusState.update { it?.copy(status = FocusStatus.FOCUSED) }
+            } else {
+                // The engine still meters the spot but the lens is back on continuous autofocus:
+                // an ordinary hold (dropped by turning away), not a lock.
+                if (pin && hasLookDir) focusAnchor = lookDir.copyOf()
+                _focusState.update { it?.copy(status = FocusStatus.FAILED, isPinned = false) }
             }
         }
         scheduleFocusDismiss()
+    }
+
+    /** Ends a tap's hold or a long-press lock: continuous autofocus and normal metering again. */
+    fun releaseFocus() {
+        if (_focusState.value == null && focusAnchor == null) return
+        focusSeq++
+        focusJob?.cancel()
+        focusAnchor = null
+        _focusState.value = null
+        captureEngine.cancelFocus()
     }
 
     fun initSensors(sensorManager: SensorManager) {
@@ -1158,6 +1286,7 @@ class CameraViewModel(
                 ux = rotationMatrix[6]; uy = rotationMatrix[7]; uz = rotationMatrix[8]
                 lookDir[0] = rotationMatrix[2]; lookDir[1] = rotationMatrix[5]; lookDir[2] = rotationMatrix[8]
                 hasLookDir = true
+                updateCaptureMotion()
                 smoothing = 0.25f
             }
             Sensor.TYPE_ACCELEROMETER -> {
@@ -1208,6 +1337,32 @@ class CameraViewModel(
 
     private fun degreesAsin(v: Float): Float = Math.toDegrees(asin(v.coerceIn(-1f, 1f).toDouble())).toFloat()
 
+    /**
+     * Motion reticle of a hold-still capture: how far the camera direction has moved from where
+     * it pointed when the capture began, along the device's x and y axes at that moment.
+     * [rotationMatrix] must be current (rotation-vector sensors only).
+     */
+    private fun updateCaptureMotion() {
+        if (!_uiState.value.isHoldStillCapture) {
+            if (motionAnchor != null) {
+                motionAnchor = null
+                _captureMotion.value = androidx.compose.ui.geometry.Offset.Zero
+            }
+            return
+        }
+        val anchor = motionAnchor ?: rotationMatrix.copyOf().also { motionAnchor = it }
+        // Columns of the matrix are the device axes in world coordinates; the third one is the
+        // screen normal, which points away from where the camera looks.
+        val dx = rotationMatrix[2] - anchor[2]
+        val dy = rotationMatrix[5] - anchor[5]
+        val dz = rotationMatrix[8] - anchor[8]
+        val alongX = dx * anchor[0] + dy * anchor[3] + dz * anchor[6]
+        val alongY = dx * anchor[1] + dy * anchor[4] + dz * anchor[7]
+        // Camera turned right = normal moved toward -x; tilted down = normal moved toward +y.
+        val zoom = _zoomState.value.level
+        _captureMotion.value = androidx.compose.ui.geometry.Offset(-degreesAsin(alongX) * zoom, degreesAsin(alongY) * zoom)
+    }
+
     /** Icon/UI orientation with hysteresis so it doesn't flicker around 45 degrees. */
     private fun updateOrientation(roll: Float) {
         val current = _orientationState.value
@@ -1246,16 +1401,13 @@ class CameraViewModel(
         return timestampNs - faceDownSinceNs >= FACE_DOWN_DELAY_NS
     }
 
-    /** Moving the camera away from a tap-focused subject returns to continuous AF (as on Pixel). */
+    /**
+     * Moving the camera away from a tap-focused subject returns to continuous AF (as on Pixel).
+     * How far that is shrinks with zoom (FocusPolicy); a long-press lock has no anchor and stays.
+     */
     private fun releaseFocusIfMoved() {
         val anchor = focusAnchor ?: return
-        val dot = anchor[0] * lookDir[0] + anchor[1] * lookDir[1] + anchor[2] * lookDir[2]
-        if (dot < FOCUS_RELEASE_COS) {
-            focusAnchor = null
-            focusJob?.cancel()
-            _focusState.value = null
-            captureEngine.cancelFocus()
-        }
+        if (FocusPolicy.hasTurnedAway(anchor, lookDir, _zoomState.value.level)) releaseFocus()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -1273,7 +1425,9 @@ class CameraViewModel(
         const val FACE_DOWN_ENTER_DEG = 20f
         const val FACE_DOWN_EXIT_DEG = 30f
         const val FACE_DOWN_DELAY_NS = 1_000_000_000L
-        /** cos(10 degrees): turning the camera further away drops a tap-focus lock. */
-        const val FOCUS_RELEASE_COS = 0.985f
+        /** How long the full-size focus ring and its brightness slider stay after the last touch. */
+        const val FOCUS_RING_MS = 4000L
+        /** A scan with no result after this long is given up (CameraX times out at 5 s). */
+        const val FOCUS_SCAN_TIMEOUT_MS = 6000L
     }
 }

@@ -55,6 +55,14 @@ class ModeCapabilitiesTest {
     }
 
     @Test
+    fun autoNightIsTheDefault() {
+        assertEquals(LightMode.AUTO_NIGHT_SIGHT, UserPreferences().lightMode)
+        assertEquals(FlashMode.OFF, UserPreferences().effectiveFlashMode)
+        assertEquals(CapturePipeline.PHOTO, caps(CameraMode.PHOTO).pipeline)
+        assertTrue(caps(CameraMode.PHOTO, dark = true).autoNightActive)
+    }
+
+    @Test
     fun autoNightBeatsHdrInTheDark() {
         val prefs = UserPreferences(lightMode = LightMode.AUTO_NIGHT_SIGHT, hdrPhoto = true)
         assertEquals(CapturePipeline.HDR, caps(CameraMode.PHOTO, prefs).pipeline)
@@ -148,7 +156,9 @@ class ModeCapabilitiesTest {
             assertFalse(c.supportsQuickTake)
             assertTrue(c.supportsTimer)
             assertTrue(c.pipeline.reportsProgress)
-            assertTrue(c.pipeline.showsProcessingOverlay)
+            // Night shows its hold-still viewfinder UI; Long exposure the full-screen overlay.
+            assertEquals(mode == CameraMode.NIGHT_SIGHT, c.pipeline.showsHoldStillUi)
+            assertEquals(mode == CameraMode.LONG_EXPOSURE, c.pipeline.showsProcessingOverlay)
             assertFalse(c.showsResolutionChip)
         }
     }

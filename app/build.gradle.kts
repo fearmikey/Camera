@@ -6,7 +6,7 @@ plugins {
 
 // Optional per-ABI builds (e.g. for F-Droid): ./gradlew assembleRelease -PabiFilter=arm64-v8a
 // Each ABI gets a distinct versionCode (base * 10 + n) so they can be published side by side.
-val baseVersionCode = 15
+val baseVersionCode = 16
 val abiVersionOffsets = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86" to 3, "x86_64" to 4)
 val abiFilter: String? = providers.gradleProperty("abiFilter").orNull?.also {
     require(it in abiVersionOffsets) { "Unknown abiFilter '$it'. Use one of ${abiVersionOffsets.keys}" }
@@ -21,7 +21,7 @@ android {
         minSdk = 31
         targetSdk = 35
         versionCode = abiFilter?.let { baseVersionCode * 10 + abiVersionOffsets.getValue(it) } ?: baseVersionCode
-        versionName = "1.2.5"
+        versionName = "1.2.6"
 
         abiFilter?.let { ndk { abiFilters += it } }
 
@@ -63,6 +63,13 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.22.1"
         }
+    }
+
+    // Portrait's ONNX models are read through a file descriptor straight into native memory
+    // (ImageProcessor.readAssetDirect), which needs them stored, not deflated; the weights
+    // barely compress anyway.
+    androidResources {
+        noCompress += "onnx"
     }
 
     packaging {

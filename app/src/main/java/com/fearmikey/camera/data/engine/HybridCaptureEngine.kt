@@ -77,7 +77,10 @@ class HybridCaptureEngine(
             cameraXProvider.capturePhoto(onSuccess, onError)
             return
         }
-        // Release the device for direct Camera2 access, then always restore CameraX.
+        // A long-press lock shoots with the lens where CameraX locked it (null without a lock).
+        camera2Provider.setLockedFocusDistance(cameraXProvider.lockedFocusDistance())
+        // Release the device for direct Camera2 access, then always restore CameraX. The restart
+        // ends any tap hold or lock (CameraXProvider reports it: setOnFocusReleasedListener).
         cameraXProvider.unbind()
         val done: (String) -> Unit = { uri ->
             onMain {
@@ -196,15 +199,21 @@ class HybridCaptureEngine(
         camera2Provider.setZoom(ratio)
     }
 
-    override fun focusAt(x: Float, y: Float, onComplete: (Boolean) -> Unit) {
-        cameraXProvider.focusAt(x, y, onComplete)
-        // Camera2 remembers the point and meters/focuses there in its next capture.
-        camera2Provider.focusAt(x, y)
+    override fun focusAt(x: Float, y: Float, lock: Boolean, onComplete: (Boolean) -> Unit) {
+        cameraXProvider.focusAt(x, y, lock, onComplete)
+        // Camera2 remembers the point and meters/focuses there in its next capture (a long-press
+        // lock's lens position is handed over in capturePhoto, once CameraX has measured it).
+        camera2Provider.focusAt(x, y, lock)
     }
 
     override fun cancelFocus() {
         cameraXProvider.cancelFocus()
         camera2Provider.cancelFocus()
+    }
+
+    override fun setOnFocusReleasedListener(listener: () -> Unit) {
+        // Only CameraX holds live focus state; it reports on the main thread.
+        cameraXProvider.setOnFocusReleasedListener(listener)
     }
 
     override fun setViewfinderAspectRatio(widthOverHeight: Float) {
@@ -271,9 +280,23 @@ class HybridCaptureEngine(
         camera2Provider.setOnCaptureProgressListener { p -> onMain { listener(p) } }
     }
 
+    override fun setOnCaptureStageListener(listener: (com.fearmikey.camera.domain.model.CaptureStage) -> Unit) {
+        cameraXProvider.setOnCaptureStageListener(listener)
+        // Camera2 reports from its background thread.
+        camera2Provider.setOnCaptureStageListener { stage -> onMain { listener(stage) } }
+    }
+
+    // Only Camera2 runs multi-frame bursts.
+    override fun finishCaptureEarly() = camera2Provider.finishCaptureEarly()
+
     override fun setOnCodeScanListener(listener: (CodeScanFrame) -> Unit) {
         cameraXProvider.setOnCodeScanListener(listener)
         camera2Provider.setOnCodeScanListener(listener)
+    }
+
+    override fun setOnCaptureHandedOffListener(listener: () -> Unit) {
+        cameraXProvider.setOnCaptureHandedOffListener(listener)
+        camera2Provider.setOnCaptureHandedOffListener(listener)
     }
 
     override fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit) {

@@ -7,14 +7,15 @@ data class UserPreferences(
     val aspectRatio: AspectRatio = AspectRatio.RATIO_4_3,
     val videoResolution: VideoResolution = VideoResolution.RES_1080P,
     /** "Framing hints": horizon and top-down levels. */
-    val showLeveler: Boolean = false,
+    val showLeveler: Boolean = true,
     val locationTagging: Boolean = false,
     val cameraSounds: Boolean = true,
     val gridMode: GridMode = GridMode.OFF,
     val mirrorSelfies: Boolean = false,
     val timerLight: Boolean = false,
     val timer: TimerMode = TimerMode.OFF,
-    val lightMode: LightMode = LightMode.NONE,
+    /** Auto Night by default: no flash, dark Photo scenes use the Night pipeline. */
+    val lightMode: LightMode = LightMode.AUTO_NIGHT_SIGHT,
     val macroFocus: MacroMode = MacroMode.OFF,
     val resolution: ResolutionMode = ResolutionMode.MP_12,
     val saveMode: ImageSaveMode = ImageSaveMode.JPEG,

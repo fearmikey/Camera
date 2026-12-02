@@ -3,7 +3,9 @@ package com.fearmikey.camera.ui.camera
 import android.net.Uri
 import com.fearmikey.camera.domain.model.CaptureType
 import com.fearmikey.camera.domain.model.CameraMode
+import com.fearmikey.camera.domain.model.CapturePhase
 import com.fearmikey.camera.domain.model.CapturePipeline
+import com.fearmikey.camera.domain.model.CaptureStage
 import com.fearmikey.camera.domain.model.ModeCapabilities
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
@@ -12,10 +14,33 @@ import com.fearmikey.camera.domain.model.ScannedCode
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.geometry.Offset
 
+/** Outcome of the autofocus scan a tap or long-press started. */
+enum class FocusStatus {
+    SCANNING,
+    FOCUSED,
+    /** Nothing sharp there: the spot is still metered, the lens is back on continuous autofocus. */
+    FAILED,
+}
+
+/**
+ * What a tap or long-press on the viewfinder holds, until it is released (the camera turns
+ * away, another tap, a mode/camera switch, the camera session restarts).
+ */
 @Stable
 data class FocusState(
+    /** Normalized (0..1) viewfinder position. */
     val point: Offset,
-    val isLocked: Boolean
+    val status: FocusStatus = FocusStatus.SCANNING,
+    /**
+     * Long-press AE/AF lock: focus and exposure stay as they are while the picture is
+     * recomposed. Turning the camera doesn't release it.
+     */
+    val isPinned: Boolean = false,
+    /**
+     * Full-size ring with the brightness slider (the first seconds, and while adjusting);
+     * afterwards the ring shrinks to a marker that shows the hold is still on.
+     */
+    val isExpanded: Boolean = true,
 )
 
 /**
@@ -57,11 +82,15 @@ data class CameraUiState(
     val recordingDuration: String = "00:00",
     val isProMode: Boolean = false,
     val isProcessing: Boolean = false,
+    /** Photos captured but still being finished in the background (Portrait); the shutter is free. */
+    val pendingSaves: Int = 0,
     val backgroundTaskMessage: String? = null,
     val isPanoramaCapturing: Boolean = false,
     val timerCountdown: Int? = null,
     /** 0..1 progress of the running multi-frame capture (CaptureEngine.setOnCaptureProgressListener). */
     val captureProgress: Float = 0f,
+    /** Stage of the running hold-still capture (Night); null when idle or not reported yet. */
+    val captureStage: CaptureStage? = null,
     /** Preset buttons for the current mode and camera (ZoomPolicy.presets). */
     val zoomPresets: List<Float> = listOf(0.6f, 1.0f, 2.0f),
     /** Zoom ratio -> label factor (CameraHardwareCapabilities.zoomLabelScale, e.g. 0.7 -> ".7x"). */
@@ -105,4 +134,23 @@ data class CameraUiState(
     /** The capture in progress reports [captureProgress] (Night / Auto Night, Long exposure, HDR). */
     val showsCaptureProgress: Boolean
         get() = capturePipeline?.reportsProgress == true
+
+    /** A slow multi-frame capture is running under the full-screen progress overlay. */
+    val showsProcessingOverlay: Boolean
+        get() = isProcessing && capturePipeline?.showsProcessingOverlay == true
+
+    /**
+     * A Night capture is running with its viewfinder UI ("Hold still" pill, countdown dial,
+     * stop shutter) instead of the overlay.
+     */
+    val isHoldStillCapture: Boolean
+        get() = isProcessing && capturePipeline?.showsHoldStillUi == true
+
+    /** The shutter is a stop button: the hold-still capture can still be finished early. */
+    val canFinishCaptureEarly: Boolean
+        get() = isHoldStillCapture && captureStage?.phase != CapturePhase.PROCESSING
+
+    /** A slow multi-frame capture holds the camera: no mode changes, Back is swallowed. */
+    val isSlowCapture: Boolean
+        get() = showsProcessingOverlay || isHoldStillCapture
 }

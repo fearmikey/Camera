@@ -58,23 +58,27 @@ import kotlin.math.max
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
- * Live view while Camera2 records (Slow motion, Time lapse). CameraX is released then, so the
+ * Live view while Camera2 records (Slow motion, Time lapse) or runs a Night burst ([isRecording]
+ * is then "a capture is running"). CameraX is released then, so the
  * PreviewView stops; this TextureView, laid over it with the viewfinder's bounds, receives the
  * recording session's preview stream (handed to the engine through [onTarget]). It is
  * transparent until the first frame. After a recording its last frame stays up as a freeze frame
  * until [previewView] streams again; then a fresh TextureView replaces it.
  *
  * If no frame arrives (the camera rejected the extra output), [fallbackText] dims the
- * viewfinder instead. [hint] is shown at the bottom while recording with a live view.
+ * viewfinder instead (null: nothing, the caller shows its own stand-in). [hint] is shown at the
+ * bottom while recording with a live view. [mirror] flips the view like the PreviewView does
+ * for the front camera.
  */
 @Composable
 fun RecordingPreview(
     previewView: PreviewView?,
     isRecording: Boolean,
-    fallbackText: String,
+    fallbackText: String?,
     onTarget: (RecordingPreviewTarget?) -> Unit,
     modifier: Modifier = Modifier,
     hint: String? = null,
+    mirror: Boolean = false,
 ) {
     var generation by remember { mutableIntStateOf(0) }
     DisposableEffect(previewView) {
@@ -126,6 +130,7 @@ fun RecordingPreview(
                     }
                 },
                 update = { view ->
+                    view.scaleX = if (mirror) -1f else 1f
                     streamSize?.let {
                         view.tag = it
                         view.cropTo(it)
@@ -142,7 +147,7 @@ fun RecordingPreview(
                 showFallback = true
             }
         }
-        if (showFallback) {
+        if (showFallback && fallbackText != null) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
                 Text(fallbackText, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
             }
