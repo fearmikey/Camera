@@ -21,7 +21,8 @@
 //                       [--no-model]                     GrabCut only, as without the network
 //                       [--model file.onnx]              another PP-HumanSeg-style model
 //                       [--no-depth]                     uniform blur, as without the depth model
-//                       [--depth-model file.onnx]        another MiDaS-small-style model
+//                       [--depth-model file.onnx]        another depth model with the same input and output
+//                       [--focus x,y]                    a held tap, normalized (else the note's focus=)
 #include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
 #include "PortraitSegNet.hpp"
@@ -81,6 +82,7 @@ struct CaptureNote {
     bool found = false;
     float strength = 1.f;
     std::vector<cv::Rect2f> faces;
+    std::vector<float> focus;  // a held tap {x, y}, normalized; empty if none
     long deviceMs = -1;  // only on the phone's blurred result
     // The viewfinder's live blur before the shot (PortraitFaceAnalyzer.timingNote): ms per
     // overlay, between overlays, and behind the camera (-1 unknown). Empty if not recorded.
@@ -111,6 +113,7 @@ CaptureNote readCaptureNote(const std::string& path) {
             const std::string name = field.substr(0, eq), value = field.substr(eq + 1);
             if (name == "strength") note.strength = std::stof(value);
             if (name == "faces") note.faces = parseBoxes(value);
+            if (name == "focus") note.focus = floats(value);
             if (name == "ms") note.deviceMs = std::stol(value);
             if (name == "live") note.live = floats(value);
         }
@@ -162,7 +165,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: portrait_photo <in.jpg> <outPrefix> [--strength s] [--no-faces]\n"
                      "                      [--faces l,t,r,b[|l,t,r,b...]] [--eyes midX,midY,distance]...\n"
-                     "                      [--no-model] [--model file.onnx] [--no-depth] [--depth-model file.onnx]\n");
+                     "                      [--no-model] [--model file.onnx] [--no-depth] [--depth-model file.onnx]\n"
+                     "                      [--focus x,y]\n");
         return 2;
     }
     const std::string input = argv[1], out = argv[2];
@@ -187,6 +191,7 @@ int main(int argc, char** argv) {
     }
 
     float strength = note.found ? note.strength : 1.f;
+    std::vector<float> focus = note.focus;
     std::vector<cv::Rect2f> faces;
     std::string source;
     std::string modelFile = PORTRAIT_MODEL_FILE;
@@ -206,6 +211,9 @@ int main(int argc, char** argv) {
                 depthModelFile = argv[++i];
             } else if (i + 1 < argc && arg == "--strength") {
                 strength = std::stof(argv[++i]);
+            } else if (i + 1 < argc && arg == "--focus") {
+                focus = floats(argv[++i]);
+                if (focus.size() != 2) throw std::invalid_argument("--focus");
             } else if (i + 1 < argc && arg == "--faces") {
                 for (const auto& f : parseBoxes(argv[++i])) faces.push_back(f);
                 source = "command line";
@@ -242,6 +250,7 @@ int main(int argc, char** argv) {
         return ok;
     };
     if (!modelFile.empty() && !loadModel(modelFile, portrait::loadSegmentationModel)) return 1;
+    // Both the photo's and the viewfinder's depth session, as the app loads them.
     if (!depthModelFile.empty() && !loadModel(depthModelFile, portrait::loadDepthModel)) return 1;
 
     cv::Mat rgba;
@@ -255,14 +264,22 @@ int main(int argc, char** argv) {
         cv::resize(rgba, small, cv::Size(), s, s, cv::INTER_AREA);
         // The grading the app refreshes about once a second on another thread (here from
         // this same frame): how far the background is from the people. Empty = uniform blur.
-        cv::Mat farness;
+        // Without a face the app also takes what the photo would keep sharp from that depth run
+        // (the depth thread gets a 256 px copy) and uses it in place of the person network.
+        cv::Mat farness, depthSubject;
         {
-            const cv::Mat depthProb = portrait::personProbability(small);
-            const cv::Mat disparity = portrait::relativeDisparity(small);
-            if (!depthProb.empty() && !disparity.empty()) farness = portrait::previewFarness(depthProb, disparity, small.size());
+            cv::Mat depthFrame;
+            const double d = 256.0 / std::max(small.cols, small.rows);
+            cv::resize(small, depthFrame, cv::Size(), d, d, cv::INTER_AREA);
+            const cv::Mat depthProb = portrait::personProbability(depthFrame);
+            const cv::Mat disparity = portrait::previewDisparity(depthFrame);
+            if (!depthProb.empty() && !disparity.empty()) {
+                depthSubject = portrait::previewSubject(depthFrame, depthProb, disparity, faces);
+                farness = portrait::previewFarness(depthSubject.empty() ? depthProb : depthSubject, disparity, depthFrame.size());
+            }
         }
         const auto p0 = std::chrono::steady_clock::now();
-        const cv::Mat prob = portrait::personProbability(small);
+        const cv::Mat prob = depthSubject.empty() ? portrait::personProbability(small) : depthSubject;
         cv::Mat overlay(small.size(), CV_8UC4);
         if (!prob.empty()) {
             portrait::renderPreviewOverlay(small, prob, strength, overlay, &farness);
@@ -281,8 +298,9 @@ int main(int argc, char** argv) {
             }
             cv::resize(shown, shown, cv::Size(), 2, 2, cv::INTER_LINEAR);
             cv::imwrite(out + "_preview.jpg", shown, {cv::IMWRITE_JPEG_QUALITY, 88});
-            std::printf("%s: live preview frame %dx%d in %lld ms on this machine, %s blur\n", name.c_str(),
-                        small.cols, small.rows, static_cast<long long>(pms), farness.empty() ? "uniform" : "graded");
+            std::printf("%s: live preview frame %dx%d in %lld ms on this machine, %s blur, %s\n", name.c_str(),
+                        small.cols, small.rows, static_cast<long long>(pms), farness.empty() ? "uniform" : "graded",
+                        depthSubject.empty() ? "people network" : "subject by depth");
         }
     }
 
@@ -301,7 +319,10 @@ int main(int argc, char** argv) {
                         cv::mean(subjectProb, marked)[0],
                         100.0 * cv::countNonZero(subjectProb > 0.9) / std::max(1, cv::countNonZero(marked)));
         }
-        portrait::renderBokeh(rgba, faces, strength, &stats, &alpha, &subjectProb, &disparity);
+        const cv::Point2f focusPoint(focus.size() == 2 ? focus[0] : 0.f, focus.size() == 2 ? focus[1] : 0.f);
+        if (focus.size() == 2) std::printf("%s: tap held at %.3f,%.3f\n", name.c_str(), focus[0], focus[1]);
+        portrait::renderBokeh(rgba, faces, strength, &stats, &alpha, &subjectProb, &disparity,
+                              focus.size() == 2 ? &focusPoint : nullptr);
     } catch (const cv::Exception& e) {
         std::fprintf(stderr, "%s: pipeline failed: %s\n", name.c_str(), e.what());
         return 1;
@@ -313,6 +334,13 @@ int main(int argc, char** argv) {
                 stats.network ? (stats.byDepth ? "network + depth" : "network") : stats.byDepth ? "depth" : "GrabCut",
                 stats.graded ? "graded" : "uniform",
                 strength, static_cast<long long>(ms), stats.subjectArea * 100.0);
+    if (stats.trimmed) {
+        std::printf("%s: parts of the person mask far behind the faces were dropped\n", name.c_str());
+    }
+    if (stats.facesIgnored) {
+        std::printf("%s: the person network does not mark the face, so it was ignored (no person's)\n",
+                    name.c_str());
+    }
     if (stats.networkDepthAgreement >= 0) {
         std::printf("%s: no face; the network's person and the depth of field agree on %.0f%% of their area\n",
                     name.c_str(), stats.networkDepthAgreement * 100.0);

@@ -64,6 +64,9 @@ fun SettingsSheet(
     ViewfinderTheme {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        // Opens at its full height: the half-height stop left a few rows in a small scrolling
+        // window, and dragging up scrolled them instead of raising the sheet.
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = SheetColor,
         contentColor = Color.White,
         scrimColor = Color.Black.copy(alpha = 0.25f),

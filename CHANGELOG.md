@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.7] - 2026-12-04
+
+### Added
+- Portrait: tap and hold on a pet or an object to make it the subject when no face is in view. The live blur preview shows which subject the photo will keep sharp.
+- Manual shutter speeds slower than 1/30 s no longer slow the viewfinder down to a few frames a second: it keeps running smoothly and shows how bright the photo will be, and only the photo uses the long exposure.
+- Portrait's shutter button shows a portrait icon.
+
+### Improved
+- Portrait estimates depth with Depth Anything V2 Small instead of MiDaS small. Edges are cleaner, the blur grades more evenly with distance, and pets and objects without a face are picked out more reliably. With people in the frame, things far behind them that the person cut-out had included (fan blades, items on a shelf) are now blurred, and faces that do not belong to a person (a dog's face) no longer make it look for a person. The depth model runs with ONNX Runtime (MIT, from Maven Central, native library only). The app still has no network access. Each APK is about 70 MB larger.
+- Night in dark rooms: the camera first takes a test frame and raises the exposure if it comes out too dark, instead of trusting an auto-exposure that has hit its limit. Frames can be up to 1/3 s long with optical stabilization, and a capture takes about 3 seconds (6–12 frames) instead of up to 8, so a dark hallway shows the room instead of coming out black. Very dark scenes are brightened only as far as the light gathered allows, so they stay dim rather than getting noisy.
+- The in-camera settings sheet opens at full height instead of stopping halfway with the rows in a small scrolling area.
+
+### Fixed
+- When Portrait photos are queued, each shot's blurred and original photos stay next to each other in the gallery.
+
 ## [1.2.6] - 2026-12-01
 
 ### Added

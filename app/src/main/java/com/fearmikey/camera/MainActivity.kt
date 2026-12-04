@@ -1888,6 +1888,21 @@ fun CameraControls(
                         modifier = Modifier.size(30.dp),
                     )
                 }
+                // Portrait: person-on-hatching glyph on the white disc. Not while a QuickTake
+                // recording has turned the disc into the red stop square.
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = currentMode == CameraMode.PORTRAIT && !isRecording,
+                    enter = androidx.compose.animation.fadeIn(),
+                    exit = androidx.compose.animation.fadeOut(),
+                ) {
+                    RotatableIcon(
+                        imageVector = com.fearmikey.camera.ui.camera.PortraitShutterGlyph,
+                        contentDescription = null,
+                        targetRotation = orientation,
+                        tint = Color.Black,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
             }
 
             // Right Button: Flip Camera or Video Snapshot (no button while recording in modes

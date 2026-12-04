@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace portrait {
 namespace {
@@ -59,6 +60,14 @@ constexpr double kDepthBandFrac = 0.03;       // band beside the subject whose d
 // (kNetDepthAgreement, intersection over union) the two are merged (mergeGuess).
 constexpr double kFocusCenterSigma = 0.18;
 constexpr double kFocusNearBias = 0.5;
+// In that vote, a pixel standing in front of what is behind it on its row (rowStandOut) by
+// kFocusStandOut of the whole depth range counts fully, one that does not (wall, ground)
+// kFocusFlatWeight as much.
+constexpr double kFocusStandOut = 0.15;
+constexpr double kFocusFlatWeight = 0.1;
+// A held tap replaces that vote: the focus is the median distance within kFocusTapFrac of the
+// long side around it (CameraXProvider meters a spot of about that size).
+constexpr double kFocusTapFrac = 0.025;
 constexpr double kFocusJump = 6.0;        // distance changing faster than this (ranges per long side) is a jump, not a slope
 constexpr double kFocusMinPiece = 0.002;  // cut-off pieces of the network's part under this share of the frame are dropped
 constexpr double kFocusNearPiece = 0.35;
@@ -72,6 +81,27 @@ constexpr double kFocusKeepArea = 0.02;   // in-focus islands under this share o
 constexpr double kFocusBandFrac = 0.02;   // the fade starts this far (of the long side) outside the core
 constexpr double kFocusMinBlur = 0.15;    // share of the radius right outside the depth of field
 constexpr double kNetDepthAgreement = 0.5;
+// The depth of field is a slab of distance, but a subject has depth of its own: a rooster's tail
+// fans out behind its body and falls outside the slab (completeByDepth). What stands out from
+// what is behind it on both sides of its row by kStandOut of the range (a head or a tail with
+// wall left and right, unlike the ground, which has ground at its own distance beside it),
+// lies between kFocusFarPiece farther and kStandNear nearer than the focus, and joins the
+// subject belongs to it and stays fully sharp. The depth network's outline is good enough for
+// this (Depth Anything V2 at 518 px; with MiDaS small, which rounded the outline into a blob
+// and lost white feathers against a white wall, a GrabCut by color had to decide the edge,
+// and that blurred white-on-white tails and thin legs once the depth was better than color).
+constexpr double kStandOut = 0.25;
+constexpr double kStandNear = 1.0;
+// People with faces (trimPeopleByDepth): the person network takes thin things radiating from
+// behind a head for person (ceiling-fan blades). Its parts farther behind the farthest face
+// than kPeopleTrimFar of the face-to-background range are dropped, judged by the nearest
+// depth within kPeopleTrimBandFrac of the long side (the depth's soft edge along hair and
+// shoulders must not eat them). A trim taking more than kPeopleTrimMax of the mask is not
+// trusted (a depth error) and skipped.
+constexpr double kPeopleTrimFar = 0.5;
+constexpr double kPeopleTrimBandFrac = 0.01;
+constexpr double kPeopleTrimMax = 0.25;
+constexpr double kGrowMinArea = 0.005;    // standing-out parts smaller than this share of the frame are left alone
 // Live preview overlay: person probability mapped to subject 0..1 across this range.
 constexpr double kPreviewLow = 0.35;
 constexpr double kPreviewHigh = 0.65;
@@ -791,6 +821,29 @@ void keepJoined(cv::Mat& mask, const cv::Mat& seeds) {
     }
 }
 
+// How far each pixel of a (smoothed) disparity or offset map stands in front of what is behind
+// it on its row: its value minus the nearer of the farthest values to its left and to its right.
+// A thing with something far on both sides (a head against a wall) stands out; the ground, a
+// wall, or a subject running off both sides of the frame does not.
+cv::Mat rowStandOut(const cv::Mat& v) {
+    CV_Assert(v.type() == CV_32F);
+    const int w = v.cols, h = v.rows;
+    cv::Mat out(v.size(), CV_32F);
+    std::vector<float> left(static_cast<size_t>(w));
+    for (int y = 0; y < h; ++y) {
+        const float* s = v.ptr<float>(y);
+        float* o = out.ptr<float>(y);
+        float m = s[0];
+        for (int x = 0; x < w; ++x) left[static_cast<size_t>(x)] = m = std::min(m, s[x]);
+        m = s[w - 1];
+        for (int x = w - 1; x >= 0; --x) {
+            m = std::min(m, s[x]);
+            o[x] = s[x] - std::max(m, left[static_cast<size_t>(x)]);
+        }
+    }
+    return out;
+}
+
 // What is in focus when nobody's face is in the picture: everything near the distance of the
 // thing in the middle of the frame, as a lens would render it.
 struct DepthSubject {
@@ -801,12 +854,24 @@ struct DepthSubject {
     cv::Mat jump;     // 0/255, same size: where the distance jumps instead of sloping
     cv::Mat offset;   // CV_32F, same size: distance from the focus / range, the least within a small
                       // neighborhood (so it is only large where everything around is far too)
+    cv::Mat rel;      // CV_32F, same size: signed (disparity - focus) / range, negative = farther
     DepthScale scale;
 };
 
+// The square of kFocusTapFrac of the long side around a normalized point, in a frame of `size`.
+cv::Rect tapWindow(const cv::Point2f& p, cv::Size size) {
+    const int r = std::max(1, cvRound(std::max(size.width, size.height) * kFocusTapFrac));
+    const int x = cvRound(std::clamp(p.x, 0.f, 1.f) * (size.width - 1));
+    const int y = cvRound(std::clamp(p.y, 0.f, 1.f) * (size.height - 1));
+    return cv::Rect(x - r, y - r, 2 * r + 1, 2 * r + 1) & cv::Rect(0, 0, size.width, size.height);
+}
+
 // guess: optional 0/255 mask (any size) of what the segmentation network takes for the
 // subject; the focus is then its median distance instead of the middle of the frame's.
-DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv::Mat* guess = nullptr) {
+// point: optional held tap (normalized), used without a guess: the focus is the median
+// distance around it, and only what is joined to it stays sharp.
+DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv::Mat* guess = nullptr,
+                            const cv::Point2f* point = nullptr) {
     DepthSubject out;
     const int w = disparity.cols, h = disparity.rows;
     if (w < 8 || h < 8) return out;
@@ -830,20 +895,33 @@ DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv
         }
         if (inside.size() < 50) return out;
         focus = percentileOf(inside, 0.5);
+    } else if (point) {
+        cv::Mat patch = disparity(tapWindow(*point, disparity.size())).clone();
+        std::vector<float> v(patch.begin<float>(), patch.end<float>());
+        if (v.empty()) return out;
+        focus = percentileOf(v, 0.5);
     } else {
         // The distance most of the middle of the frame is at: a thing facing the camera fills
         // one stretch of the depth histogram, the ground and walls running away from it spread
         // thin. Near stretches count for more: the subject stands in front of the rest.
+        // A wall behind the subject fills one stretch too (a good depth network makes it
+        // perfectly flat), so what stands out on its row counts fully and the rest only
+        // kFocusFlatWeight as much (see kFocusStandOut).
+        cv::Mat smooth;
+        cv::GaussianBlur(disparity, smooth, cv::Size(0, 0), std::max(1.0, std::max(w, h) * 0.005));
+        const cv::Mat lift = rowStandOut(smooth) * (1.0 / ((near - far) * kFocusStandOut));
         constexpr int kBins = 32;
         double hist[kBins] = {};
         const double scale = kBins / static_cast<double>(near - far);
         for (int y = 0; y < h; ++y) {
             const float* dr = disparity.ptr<float>(y);
+            const float* lr = lift.ptr<float>(y);
             const double v = ((y + 0.5) / h - 0.5) / kFocusCenterSigma;
             for (int x = 0; x < w; ++x) {
                 const double u = ((x + 0.5) / w - 0.5) / kFocusCenterSigma;
                 const int bin = std::clamp(static_cast<int>((dr[x] - far) * scale), 0, kBins - 1);
-                hist[bin] += std::exp(-0.5 * (u * u + v * v));
+                const double stands = std::clamp(static_cast<double>(lr[x]), 0.0, 1.0);
+                hist[bin] += std::exp(-0.5 * (u * u + v * v)) * (kFocusFlatWeight + (1.0 - kFocusFlatWeight) * stands);
             }
         }
         int best = 0;
@@ -865,7 +943,8 @@ DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv
 
     cv::Mat d;
     cv::resize(disparity, d, segSize, 0, 0, cv::INTER_CUBIC);
-    cv::Mat offset = cv::abs(d - focus) * (1.0 / range);
+    out.rel = (d - focus) * (1.0 / range);
+    cv::Mat offset = cv::abs(out.rel);
     cv::Mat mask = offset < kFocusEdge;
     cleanMask(mask, {}, kNetHoleFrac, false, kFocusKeepArea);
     // Only what is joined to the subject (the ground it stands on) stays sharp with it. Other
@@ -874,6 +953,9 @@ DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv
     cv::Mat seeds;
     if (guess) {
         cv::resize(*guess, seeds, segSize, 0, 0, cv::INTER_NEAREST);
+    } else if (point) {
+        seeds = cv::Mat(segSize, CV_8UC1, cv::Scalar(0));
+        seeds(tapWindow(*point, segSize)).setTo(255);
     } else {
         seeds = cv::Mat(segSize, CV_8UC1, cv::Scalar(0));
         seeds(cv::Rect(segSize.width * 2 / 5, segSize.height * 2 / 5, segSize.width / 5, segSize.height / 5)).setTo(255);
@@ -1032,6 +1114,88 @@ void mergeGuess(DepthSubject& focus, const cv::Mat& network, const cv::Mat& rgb)
     focus.falloff = cv::max(focus.falloff, soft);
 }
 
+// Keeps the connected parts of a 0/255 mask that share any pixel with `seeds` (none when
+// nothing does).
+void keepTouching(cv::Mat& mask, const cv::Mat& seeds) {
+    cv::Mat labels;
+    const int n = cv::connectedComponents(mask, labels, 8, CV_32S);
+    std::vector<uint8_t> keep(static_cast<size_t>(n), 0);
+    for (int y = 0; y < labels.rows; ++y) {
+        const int* l = labels.ptr<int>(y);
+        const uint8_t* s = seeds.ptr<uint8_t>(y);
+        for (int x = 0; x < labels.cols; ++x) {
+            if (s[x] && l[x] > 0) keep[static_cast<size_t>(l[x])] = 1;
+        }
+    }
+    for (int y = 0; y < labels.rows; ++y) {
+        const int* l = labels.ptr<int>(y);
+        uint8_t* m = mask.ptr<uint8_t>(y);
+        for (int x = 0; x < labels.cols; ++x) m[x] = keep[static_cast<size_t>(l[x])] ? 255 : 0;
+    }
+}
+
+// The depth subject completed by what stands out (see kStandOut). Updates its mask and falloff
+// in place: the falloff is 1 over the standing-out part, so a tail the depth puts behind the
+// body is not faded out by its distance. The in-focus part that does not stand out (the ground
+// at the feet) keeps its fade. The matte (refineMatte) snaps the outline to the picture.
+void completeByDepth(DepthSubject& focus) {
+    const cv::Mat& rel = focus.rel;
+    const int side = std::max(rel.cols, rel.rows);
+    cv::Mat smooth;
+    cv::GaussianBlur(rel, smooth, cv::Size(0, 0), std::max(1.0, side * 0.005));
+    cv::Mat stands = (rowStandOut(smooth) > kStandOut) & (rel > -kFocusFarPiece) & (rel < kStandNear);
+    // Only the standing-out parts joined to what is in focus.
+    keepTouching(stands, focus.mask);
+    if (cv::countNonZero(stands) < kGrowMinArea * stands.total()) return;
+    cleanMask(stands, {}, kNetHoleFrac, false, 0.0);
+    focus.mask |= stands;
+
+    const double ease = std::max(2.0, side * kFocusEaseFrac * 0.5);
+    cv::Mat soft;
+    stands.convertTo(soft, CV_32F, 1.0 / 255.0);
+    cv::GaussianBlur(soft, soft, cv::Size(0, 0), ease);
+    // Full strength over the whole part (the blur only softens its outline, which the matte
+    // refines anyway).
+    soft = cv::min(soft * 2.0, 1.0);
+    focus.falloff = cv::max(focus.falloff, soft);
+}
+
+// The network's people mask without what lies far behind the faces (see kPeopleTrimFar).
+// fg: 0/255 at the segmentation size, faces in its pixels. Returns whether it changed.
+bool trimPeopleByDepth(cv::Mat& fg, const cv::Mat& disparity, const std::vector<cv::Rect>& faces) {
+    if (faces.empty() || disparity.empty()) return false;
+    const cv::Size seg = fg.size();
+    cv::Mat d;
+    cv::resize(disparity, d, seg, 0, 0, cv::INTER_CUBIC);
+    std::vector<float> all(d.begin<float>(), d.end<float>());
+    const float far = percentileOf(all, kDepthFarPercentile);
+    const float near = percentileOf(all, 1.0 - kDepthFarPercentile);
+    // The farthest face sets the distance: everyone photographed stays.
+    float faceDisp = std::numeric_limits<float>::max();
+    for (const auto& f : faces) {
+        const cv::Rect inner = innerFace(f) & cv::Rect(0, 0, seg.width, seg.height);
+        if (inner.area() < 16) continue;
+        cv::Mat patch = d(inner).clone();
+        std::vector<float> v(patch.begin<float>(), patch.end<float>());
+        faceDisp = std::min(faceDisp, percentileOf(v, 0.5));
+    }
+    if (faceDisp == std::numeric_limits<float>::max()) return false;
+    const float range = faceDisp - far;
+    if (range <= 0 || range < kDepthMinSpread * (near - far)) return false;
+
+    const int side = std::max(seg.width, seg.height);
+    const int band = std::max(2, cvRound(side * kPeopleTrimBandFrac));
+    cv::Mat nearest;
+    cv::dilate(d, nearest, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * band + 1, 2 * band + 1)));
+    const cv::Mat behind = nearest < faceDisp - static_cast<float>(kPeopleTrimFar) * range;
+    const int removed = cv::countNonZero(fg & behind);
+    const int total = cv::countNonZero(fg);
+    if (removed == 0 || removed > kPeopleTrimMax * total) return false;
+    fg.setTo(0, behind);
+    cleanMask(fg, faces, kNetHoleFrac, true, kNetKeepArea);
+    return true;
+}
+
 // Intersection over union of two 0/255 masks of the same size.
 double maskAgreement(const cv::Mat& a, const cv::Mat& b) {
     const int both = cv::countNonZero(a & b);
@@ -1095,7 +1259,8 @@ double estimateNoise(const cv::Mat& rgba) {
 }  // namespace
 
 void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float strength,
-                 Stats* stats, cv::Mat* alphaOut, const cv::Mat* subjectProb, const cv::Mat* disparity) {
+                 Stats* stats, cv::Mat* alphaOut, const cv::Mat* subjectProb, const cv::Mat* disparity,
+                 const cv::Point2f* focusPoint) {
     CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
     const cv::Size full = rgba.size();
     strength = std::clamp(strength, 0.1f, 2.5f);
@@ -1110,9 +1275,25 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
         if (px.width >= 4 && px.height >= 4) faceRects.push_back(px);
     }
     cv::Mat fg;
+    const bool haveDepth = disparity && !disparity->empty();
+    bool facesIgnored = false;
     if (subjectProb && !subjectProb->empty()) {
         CV_Assert(subjectProb->type() == CV_32F);
         fg = networkMask(*subjectProb, segSize, faceRects);
+        // A face the person network does not mark is most likely not a person's: a dog's face
+        // or a pattern on a shelf. Seeding GrabCut from it keeps the wrong thing sharp (the
+        // shelf beside a dog, with the dog's head blurred), so with depth the photo is treated
+        // as faceless and the subject is found by distance. Without depth, GrabCut as before.
+        if (fg.empty() && !faceRects.empty() && haveDepth) {
+            facesIgnored = true;
+            faceRects.clear();
+            fg = networkMask(*subjectProb, segSize, faceRects);
+        }
+    }
+    bool trimmed = false;
+    if (!fg.empty() && !faceRects.empty() && disparity && !disparity->empty()) {
+        CV_Assert(disparity->type() == CV_32F);
+        trimmed = trimPeopleByDepth(fg, *disparity, faceRects);
     }
     // No face to confirm a person: the subject is what is at the distance in focus (see
     // kFocusCenterSigma). The network's guess sets that distance and is merged in when the
@@ -1122,7 +1303,14 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
     bool network = !fg.empty();
     if (faceRects.empty() && disparity && !disparity->empty()) {
         CV_Assert(disparity->type() == CV_32F);
-        if (network) {
+        // A held tap on something the network did not mark (a dog beside a person seen from
+        // behind) is what the photographer wants sharp: its guess is not tried then.
+        bool guessCoversTap = true;
+        if (network && focusPoint) {
+            const cv::Rect spot = tapWindow(*focusPoint, segSize);
+            guessCoversTap = spot.area() > 0 && cv::countNonZero(fg(spot)) * 2 > spot.area();
+        }
+        if (network && guessCoversTap) {
             focus = subjectByDepth(*disparity, segSize, &fg);
             agreement = focus.mask.empty() ? 0.0 : maskAgreement(fg, focus.mask);
             if (agreement >= kNetDepthAgreement) {
@@ -1132,12 +1320,15 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
             }
         }
         if (focus.mask.empty()) {
-            focus = subjectByDepth(*disparity, segSize);
+            focus = subjectByDepth(*disparity, segSize, nullptr, focusPoint);
             if (!focus.mask.empty()) network = false;
         }
     }
     const bool byDepth = !focus.mask.empty();
-    if (byDepth) fg = focus.mask;
+    if (byDepth) {
+        completeByDepth(focus);
+        fg = focus.mask;
+    }
     if (!network && !byDepth) {
         fg = segmentSubject(segRgb, faceRects);
         std::vector<cv::Rect> seeds = faceRects;
@@ -1208,6 +1399,8 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
         stats->network = network;
         stats->byDepth = byDepth;
         stats->networkDepthAgreement = agreement;
+        stats->trimmed = trimmed;
+        stats->facesIgnored = facesIgnored;
         stats->graded = graded;
         stats->noiseSigma = sigma;
         stats->subjectArea = cv::mean(alpha8)[0] / 255.0;
@@ -1296,6 +1489,47 @@ cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv:
     cv::Mat small;
     cv::resize(farness, small, fitLongSide(size, kPreviewFarnessSide), 0, 0, cv::INTER_AREA);
     return small;
+}
+
+cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv::Mat& disparity,
+                       const std::vector<cv::Rect2f>& faces) {
+    CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
+    if (disparity.empty()) return {};
+    CV_Assert(disparity.type() == CV_32F);
+    // As renderBokeh does without a face, at the overlay's mask size.
+    const cv::Size segSize = fitLongSide(rgba.size(), kPreviewMaskSide);
+    if (subjectProb.empty()) {
+        if (!faces.empty()) return {};
+    } else {
+        CV_Assert(subjectProb.type() == CV_32F);
+    }
+    // With faces the photo uses the person network when it marks the main one; only faces it
+    // does not back up (renderBokeh's facesIgnored) leave the subject to the depth.
+    if (!faces.empty()) {
+        std::vector<cv::Rect> faceRects;
+        for (const auto& f : faces) {
+            const cv::Rect px = toPixels(f, segSize);
+            if (px.width >= 2 && px.height >= 2) faceRects.push_back(px);
+        }
+        if (faceRects.empty() || !networkMask(subjectProb, segSize, faceRects).empty()) return {};
+    }
+    cv::Mat fg;
+    if (!subjectProb.empty()) fg = networkMask(subjectProb, segSize, {});
+    DepthSubject focus;
+    if (!fg.empty()) {
+        focus = subjectByDepth(disparity, segSize, &fg);
+        if (!focus.mask.empty() && maskAgreement(fg, focus.mask) >= kNetDepthAgreement) {
+            mergeGuess(focus, fg, resizedRgb(rgba, segSize));
+        } else {
+            focus = {};
+        }
+    }
+    if (focus.mask.empty()) focus = subjectByDepth(disparity, segSize);
+    if (focus.mask.empty()) return {};
+    completeByDepth(focus);
+    cv::Mat subject;
+    focus.mask.convertTo(subject, CV_32F, 1.0 / 255.0);
+    return subject.mul(focus.falloff);
 }
 
 void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float strength, cv::Mat& overlay,

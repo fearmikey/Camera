@@ -128,6 +128,11 @@ inline double linearToSrgb(double c) {
 constexpr double kNightKey = 0.14;         // target log-average luminance (a third of a stop under middle grey)
 constexpr double kNightHighTarget = 0.8;   // ...but the 90th percentile lands at most here (pre shoulder)
 constexpr double kNightHighPercentile = 0.90;
+// A small lit area in a black frame (a doorway down a dark hallway) is past the 90th percentile:
+// the 99th percentile of the pixels that are not clipped lights lands at most here (pre shoulder).
+constexpr double kNightPeakTarget = 3.0;
+constexpr double kNightPeakPercentile = 0.99;
+constexpr float kNightClipped = 0.9f;      // linear luminance from which a pixel is a clipped light
 constexpr double kNightMaxGain = 32.0;     // brightening cap (5 EV), incl. the capture plan's shortfall
 constexpr double kNightBlackPercentile = 0.005;
 constexpr double kNightMaxBlack = 0.02;    // black point never above this...
@@ -271,9 +276,11 @@ void finishRgb16(cv::Mat& rgb16, const FinishParams& params, cv::Mat& rgbOut) {
 //       would turn into a colored haze), capped so it can never eat the picture;
 //     - log-average and 90th percentile luminance above the black point.
 //     Gain = kNightKey / log-average, limited so the 90th percentile is not pushed past
-//     kNightHighTarget (a lit facade under a black sky sets the exposure, not the sky), never
-//     below 1 (never darker than the frames) or `minGain` (exposure the capture plan could
-//     not reach), at most kNightMaxGain.
+//     kNightHighTarget (a lit facade under a black sky sets the exposure, not the sky) nor
+//     the 99th percentile of the unclipped pixels past kNightPeakTarget (a lit doorway down
+//     a black hallway is less than a tenth of the frame), never below 1 (never darker than
+//     the frames) or `minGain` (exposure the capture plan could not reach), at most
+//     kNightMaxGain and `maxGain` (the capture plan's ceiling: past it there is only noise).
 //  2. Per pixel: a LUT per channel indexed by the exact frame sum linearizes, subtracts the
 //     black point and multiplies by the gain; an extended Reinhard shoulder with white point
 //     = gain (original white stays white) rolls street lights off instead of clipping them;
@@ -285,7 +292,7 @@ void finishRgb16(cv::Mat& rgb16, const FinishParams& params, cv::Mat& rgbOut) {
 //     gains), chroma scale, cored unsharp mask on luma (gentler at high gains, where the
 //     "detail" is mostly noise).
 //  4. Triangular dither to 8 bits.
-void nightToneMap(cv::Mat& acc, int frames, double minGain, cv::Mat& rgbOut) {
+void nightToneMap(cv::Mat& acc, int frames, double minGain, double maxGain, cv::Mat& rgbOut) {
     const double toUnit = 1.0 / (255.0 * frames);
     constexpr double kLumWeight[3] = {0.2126, 0.7152, 0.0722};
 
@@ -343,15 +350,28 @@ void nightToneMap(cv::Mat& acc, int frames, double minGain, cv::Mat& rgbOut) {
         logSum += std::log(1e-4 + y);
     }
     const double logAvg = std::exp(logSum / static_cast<double>(count));
+    // The lit part of a mostly black frame: pixels that are not clipped lights (those are white
+    // at any gain). Too few of them to measure: no limit from here.
+    std::vector<float> unclipped;
+    unclipped.reserve(count);
+    for (const float y : lum) {
+        if (y < kNightClipped) unclipped.push_back(y);
+    }
+    const double peak = unclipped.size() * 100 >= count ? percentile(std::move(unclipped), kNightPeakPercentile) : 0.0;
     const double high = percentile(std::move(lum), kNightHighPercentile);
 
-    const double autoGain = std::min(kNightKey / std::max(logAvg, 1e-4), kNightHighTarget / std::max(high, 1e-4));
-    const double gain = std::clamp(std::max(autoGain, minGain), 1.0, kNightMaxGain);
+    const double autoGain = std::min({kNightKey / std::max(logAvg, 1e-4), kNightHighTarget / std::max(high, 1e-4),
+                                      kNightPeakTarget / std::max(peak, 1e-4)});
+    // `maxGain` (what the collected light supports) limits the automatic brightening, but never
+    // the exposure the capture plan asked the merge to make up.
+    const double ceiling = std::max({std::min(maxGain, kNightMaxGain), minGain, 1.0});
+    const double gain = std::clamp(std::max(autoGain, minGain), 1.0, std::min(ceiling, kNightMaxGain));
     const double stops = std::log2(gain);
     const double look = std::clamp(stops / kNightFullLookStops, 0.0, 1.0);
     const double contrast = 1.0 + (kNightContrast - 1.0) * look;
-    LOGI("Night tone map: logAvg %.4f p90 %.4f black %.4f/%.4f/%.4f minGain %.2f -> gain %.2f contrast %.2f",
-         logAvg, high, black[0], black[1], black[2], minGain, gain, contrast);
+    LOGI("Night tone map: logAvg %.4f p90 %.4f p99 %.4f black %.4f/%.4f/%.4f gain limits %.2f..%.2f -> gain %.2f "
+         "contrast %.2f",
+         logAvg, high, peak, black[0], black[1], black[2], minGain, maxGain, gain, contrast);
 
     // --- 2. tone curve ---
     // Frame sum (exact; no intermediate rounding) -> linear light above black, x gain.
@@ -407,11 +427,16 @@ void nightToneMap(cv::Mat& acc, int frames, double minGain, cv::Mat& rgbOut) {
     acc.release();
 
     // --- 3./4. chroma denoise + saturation + luma sharpening at 16 bits, dither to 8 bits ---
+    // Noise follows the total amplification, and a low `maxGain` means the capture has done
+    // most of it on the sensor already (maxGain = ceiling / delivered sensitivity): count those
+    // stops like the merge's own, or frames shot at the ceiling would be sharpened like clean ones.
+    const double captureStops = std::log2(kNightMaxGain / std::clamp(maxGain, 1.0, kNightMaxGain));
+    const double noiseStops = std::min(stops + captureStops, std::log2(kNightMaxGain));
     FinishParams finish;
-    finish.chromaDenoiseScale = gain >= kNightStrongChromaGain ? 4 : 2;
+    finish.chromaDenoiseScale = noiseStops >= std::log2(kNightStrongChromaGain) ? 4 : 2;
     finish.saturation = 1.0 + (kNightSaturation - 1.0) * look;
-    finish.sharpenAmount = kNightSharpenAmount / (1.0 + 0.25 * stops);
-    finish.sharpenCoring = static_cast<int>(kNightSharpenCoring * (1.0 + 0.5 * stops));
+    finish.sharpenAmount = kNightSharpenAmount / (1.0 + 0.25 * noiseStops);
+    finish.sharpenCoring = static_cast<int>(kNightSharpenCoring * (1.0 + 0.5 * noiseStops));
     finishRgb16(rgb16, finish, rgbOut);
 }
 
@@ -755,7 +780,8 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightF
 
 JNIEXPORT jboolean JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightFinish(
-        JNIEnv* env, jobject, jlong ptr, jobject outBitmap, jint rotationDegrees, jfloat minGain) {
+        JNIEnv* env, jobject, jlong ptr, jobject outBitmap, jint rotationDegrees, jfloat minGain,
+        jfloat maxGain) {
     auto* s = reinterpret_cast<NightStacker*>(ptr);
     if (!s || s->frames == 0) return JNI_FALSE;
     LockedBitmap out(env, outBitmap);
@@ -766,7 +792,7 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightF
         if (s->longExposure) {
             longExposureMerge(s->linearSum, s->peak, s->frames, static_cast<double>(minGain), rgb);
         } else {
-            nightToneMap(s->accumulator, s->frames, static_cast<double>(minGain), rgb);
+            nightToneMap(s->accumulator, s->frames, static_cast<double>(minGain), static_cast<double>(maxGain), rgb);
         }
         s->accumulator.release();
         rotateInPlace(rgb, rotationDegrees);
@@ -855,35 +881,76 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadPo
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+// The depth model (ONNX Runtime, PortraitDepthNet.cpp): both the photo's and the viewfinder's
+// session from the one file; ONNX Runtime copies what it keeps, so the buffer can be dropped.
 JNIEXPORT jboolean JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadPortraitDepthModel(
         JNIEnv* env, jobject, jobject model) {
     const void* bytes = model ? env->GetDirectBufferAddress(model) : nullptr;
     const jlong size = bytes ? env->GetDirectBufferCapacity(model) : 0;
+    const auto t0 = std::chrono::steady_clock::now();
     const bool ok = size > 0 && portrait::loadDepthModel(static_cast<const char*>(bytes), static_cast<size_t>(size));
-    if (!ok) LOGE("Portrait: depth model failed to load (%lld bytes)", static_cast<long long>(size));
+    if (ok) {
+        LOGI("Portrait: depth model loaded in %.0f ms", millisSince(t0));
+    } else {
+        LOGE("Portrait: depth model failed to load (%lld bytes)", static_cast<long long>(size));
+    }
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+namespace {
+
+// A map passed as {width, height, values...} (copied into `buffer`, which the result views);
+// anything else, or null, counts as none.
+cv::Mat unpackMap(JNIEnv* env, jfloatArray packed, std::vector<jfloat>& buffer) {
+    if (!packed) return {};
+    const jsize n = env->GetArrayLength(packed);
+    if (n <= 2) return {};
+    buffer.resize(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(packed, 0, n, buffer.data());
+    const int w = static_cast<int>(buffer[0]), h = static_cast<int>(buffer[1]);
+    if (w <= 0 || h <= 0 || static_cast<jsize>(w) * h != n - 2) return {};
+    return cv::Mat(h, w, CV_32F, buffer.data() + 2);
+}
+
+void packMap(const cv::Mat& m, std::vector<jfloat>& out) {
+    out.push_back(static_cast<jfloat>(m.cols));
+    out.push_back(static_cast<jfloat>(m.rows));
+    for (int r = 0; r < m.rows; ++r) {
+        const float* row = m.ptr<float>(r);
+        out.insert(out.end(), row, row + m.cols);
+    }
+}
+
+// Normalized head boxes passed as {left, top, right, bottom, ...}; null = none.
+std::vector<cv::Rect2f> readFaceBoxes(JNIEnv* env, jfloatArray boxes) {
+    std::vector<cv::Rect2f> faces;
+    if (!boxes) return faces;
+    const jsize n = env->GetArrayLength(boxes) / 4;
+    std::vector<jfloat> v(static_cast<size_t>(n) * 4);
+    if (n > 0) env->GetFloatArrayRegion(boxes, 0, n * 4, v.data());
+    for (jsize i = 0; i < n; ++i) {
+        const float l = v[i * 4], t = v[i * 4 + 1], r = v[i * 4 + 2], b = v[i * 4 + 3];
+        if (r > l && b > t) faces.emplace_back(l, t, r - l, b - t);
+    }
+    return faces;
+}
+
+}  // namespace
+
 // Live blur preview: writes the premultiplied background-blur overlay for [frame] into
-// [overlay] (same size). [farness] (may be null) is what nativePortraitPreviewDepth returned
-// for a recent frame: with it the blur is graded by distance. False without a loaded model or
-// on failure.
+// [overlay] (same size). [farness] (may be null) is the farness part of what
+// nativePortraitPreviewDepth returned for a recent frame: with it the blur is graded by
+// distance. [subject] (may be null) is its subject part, given while the picture has not
+// moved since: then that is what stays sharp and the person network is not run. False without
+// a loaded model or on failure.
 JNIEXPORT jboolean JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitPreview(
-        JNIEnv* env, jobject, jobject frame, jobject overlay, jfloat strength, jfloatArray farness) {
-    // {width, height, values...}; anything else counts as none.
-    std::vector<jfloat> far;
-    cv::Mat farMat;
-    if (farness) {
-        const jsize n = env->GetArrayLength(farness);
-        if (n > 2) {
-            far.resize(static_cast<size_t>(n));
-            env->GetFloatArrayRegion(farness, 0, n, far.data());
-            const int w = static_cast<int>(far[0]), h = static_cast<int>(far[1]);
-            if (w > 0 && h > 0 && static_cast<jsize>(w) * h == n - 2) farMat = cv::Mat(h, w, CV_32F, far.data() + 2);
-        }
-    }
+        JNIEnv* env, jobject, jobject frame, jobject overlay, jfloat strength, jfloatArray farness,
+        jfloatArray subject) {
+    std::vector<jfloat> farBuffer, subjectBuffer;
+    cv::Mat farMat = unpackMap(env, farness, farBuffer);
+    const cv::Mat subjectMat = unpackMap(env, subject, subjectBuffer);
 
     LockedBitmap in(env, frame);
     LockedBitmap out(env, overlay);
@@ -901,7 +968,7 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
         double networkTime = 0, overlayTime = 0;
         cv::parallel_for_(cv::Range(0, 1), [&](const cv::Range&) {
             const auto t0 = std::chrono::steady_clock::now();
-            const cv::Mat subjectProb = portrait::personProbability(in.mat());
+            const cv::Mat subjectProb = subjectMat.empty() ? portrait::personProbability(in.mat()) : subjectMat;
             if (subjectProb.empty()) return;
             networkTime = millisSince(t0);
             const auto t1 = std::chrono::steady_clock::now();
@@ -930,33 +997,42 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
 }
 
 // Live blur grading: how far the background of [frame] (as nativePortraitPreview gets it) is
-// from the people in it (portrait::previewFarness), as {width, height, values...}. Runs both
-// networks, so it is far slower than a preview frame. Null without the models, on failure, or
-// when the depth shows no usable range.
+// from the subject (portrait::previewFarness), as {width, height, values...} ({0, 0} when the
+// depth shows no usable range), and when [faceBoxes] (normalized {l, t, r, b, ...} found in
+// this frame; null or empty = none) is empty or the person network does not mark its main
+// face, also what the photo would keep sharp (portrait::previewSubject), appended as
+// {width, height, values...}; the farness is then measured from that subject. Runs both networks, so it is far slower than a
+// preview frame. Null without the models, on failure, or when there is neither.
 JNIEXPORT jfloatArray JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitPreviewDepth(
-        JNIEnv* env, jobject, jobject frame) {
+        JNIEnv* env, jobject, jobject frame, jfloatArray faceBoxes) {
+    const std::vector<cv::Rect2f> faces = readFaceBoxes(env, faceBoxes);
     LockedBitmap in(env, frame);
     if (!in.ok()) return nullptr;
     try {
         const auto t0 = std::chrono::steady_clock::now();
         const cv::Mat subjectProb = portrait::personProbability(in.mat());
         if (subjectProb.empty()) return nullptr;
-        const cv::Mat disparity = portrait::relativeDisparity(in.mat());
+        const cv::Mat disparity = portrait::previewDisparity(in.mat());
         if (disparity.empty()) return nullptr;
-        const cv::Mat far = portrait::previewFarness(subjectProb, disparity, in.mat().size());
+        const cv::Mat subject = portrait::previewSubject(in.mat(), subjectProb, disparity, faces);
+        const cv::Mat far = portrait::previewFarness(subject.empty() ? subjectProb : subject, disparity, in.mat().size());
         static int runs = 0;
-        if (runs++ % 10 == 0) LOGI("Portrait preview depth: %.0f ms, %s", millisSince(t0), far.empty() ? "no usable range" : "graded");
-        if (far.empty()) return nullptr;
+        if (runs++ % 10 == 0) {
+            LOGI("Portrait preview depth: %.0f ms, %s, %s", millisSince(t0), far.empty() ? "no usable range" : "graded",
+                 subject.empty() ? "people" : "subject by depth");
+        }
+        if (far.empty() && subject.empty()) return nullptr;
 
         std::vector<jfloat> packed;
-        packed.reserve(far.total() + 2);
-        packed.push_back(static_cast<jfloat>(far.cols));
-        packed.push_back(static_cast<jfloat>(far.rows));
-        for (int r = 0; r < far.rows; ++r) {
-            const float* row = far.ptr<float>(r);
-            packed.insert(packed.end(), row, row + far.cols);
+        packed.reserve(far.total() + subject.total() + 4);
+        if (far.empty()) {
+            packed.push_back(0.f);
+            packed.push_back(0.f);
+        } else {
+            packMap(far, packed);
         }
+        if (!subject.empty()) packMap(subject, packed);
         jfloatArray result = env->NewFloatArray(static_cast<jsize>(packed.size()));
         if (result) env->SetFloatArrayRegion(result, 0, static_cast<jsize>(packed.size()), packed.data());
         return result;
@@ -1007,27 +1083,30 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameM
 // with it; neither: GrabCut), 4 = the blur is graded by depth (else uniform).
 JNIEXPORT jint JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitBokeh(
-        JNIEnv* env, jobject, jobject bitmap, jfloatArray faceBoxes, jfloat strength) {
-    std::vector<cv::Rect2f> faces;
-    if (faceBoxes) {
-        const jsize n = env->GetArrayLength(faceBoxes) / 4;
-        std::vector<jfloat> v(static_cast<size_t>(n) * 4);
-        if (n > 0) env->GetFloatArrayRegion(faceBoxes, 0, n * 4, v.data());
-        for (jsize i = 0; i < n; ++i) {
-            const float l = v[i * 4], t = v[i * 4 + 1], r = v[i * 4 + 2], b = v[i * 4 + 3];
-            if (r > l && b > t) faces.emplace_back(l, t, r - l, b - t);
-        }
-    }
+        JNIEnv* env, jobject, jobject bitmap, jfloatArray faceBoxes, jfloat strength, jfloat focusX, jfloat focusY) {
+    // A held tap (normalized); NaN = none.
+    const bool tapped = std::isfinite(focusX) && std::isfinite(focusY);
+    const cv::Point2f focusPoint(tapped ? focusX : 0.f, tapped ? focusY : 0.f);
+    const std::vector<cv::Rect2f> faces = readFaceBoxes(env, faceBoxes);
 
     LockedBitmap bmp(env, bitmap);
     if (!bmp.ok()) return 0;
     try {
         // Each is empty without its model or when inference fails: GrabCut / uniform blur then.
+        const auto t0 = std::chrono::steady_clock::now();
         const cv::Mat subjectProb = portrait::personProbability(bmp.mat());
+        const double personMs = millisSince(t0);
+        const auto t1 = std::chrono::steady_clock::now();
         const cv::Mat disparity = portrait::relativeDisparity(bmp.mat());
+        const double depthMs = millisSince(t1);
+        const auto t2 = std::chrono::steady_clock::now();
         portrait::Stats stats;
-        portrait::renderBokeh(bmp.mat(), faces, strength, &stats, nullptr, &subjectProb, &disparity);
-        LOGI("Portrait: faces=%d mask=%s blur=%s noise=%.2f subject=%.2f agreement=%.2f", stats.faces,
+        portrait::renderBokeh(bmp.mat(), faces, strength, &stats, nullptr, &subjectProb, &disparity,
+                              tapped ? &focusPoint : nullptr);
+        LOGI("Portrait: person %.0f ms, depth %.0f ms, render %.0f ms; faces=%d ignored=%d tap=%s trimmed=%d "
+             "mask=%s blur=%s noise=%.2f subject=%.2f agreement=%.2f",
+             personMs, depthMs, millisSince(t2), stats.faces, stats.facesIgnored ? 1 : 0,
+             tapped ? "yes" : "no", stats.trimmed ? 1 : 0,
              stats.network ? (stats.byDepth ? "network+depth" : "network") : stats.byDepth ? "depth" : "grabcut",
              stats.graded ? "graded" : "uniform", stats.noiseSigma, stats.subjectArea, stats.networkDepthAgreement);
         return 1 | (stats.network ? 2 : 0) | (stats.graded ? 4 : 0) | (stats.byDepth ? 8 : 0);

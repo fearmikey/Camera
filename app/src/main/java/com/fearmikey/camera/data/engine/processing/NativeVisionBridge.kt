@@ -28,10 +28,11 @@ object NativeVisionBridge {
         uvPixelStride: Int,
     ): Boolean
     external fun nativeNightFrameCount(ptr: Long): Int
-    // Night: brighten in linear light by max(minGain, measured gain, up to 5 EV) with a black
-    // point, highlight roll-off, contrast curve and chroma denoise. Long exposure: linear mean
-    // x minGain with light-trail recovery. Both are sharpened once and dithered from 16 to 8 bits.
-    external fun nativeNightFinish(ptr: Long, out: Bitmap, rotationDegrees: Int, minGain: Float): Boolean
+    // Night: brighten in linear light by max(minGain, measured gain), at most maxGain and 5 EV,
+    // with a black point, highlight roll-off, contrast curve and chroma denoise. Long exposure:
+    // linear mean x minGain with light-trail recovery (maxGain unused). Both are sharpened once
+    // and dithered from 16 to 8 bits.
+    external fun nativeNightFinish(ptr: Long, out: Bitmap, rotationDegrees: Int, minGain: Float, maxGain: Float): Boolean
     external fun nativeNightRelease(ptr: Long)
 
     // HDR: MTB alignment + Mertens exposure fusion. All inputs and output share one size.
@@ -42,20 +43,28 @@ object NativeVisionBridge {
     // GrabCut alone.
     external fun nativeLoadPortraitModel(model: ByteBuffer): Boolean
 
-    // Portrait's depth network (PortraitDepthNet.cpp), likewise. Without it the blur is uniform.
+    // Portrait's depth network (PortraitDepthNet.cpp, ONNX Runtime), likewise: one file, opened as
+    // the photo's (518 px) and the viewfinder's (266 px) session. Without it the blur is uniform.
     external fun nativeLoadPortraitDepthModel(model: ByteBuffer): Boolean
 
     // Portrait's live viewfinder blur: fills [overlay] (same size as the small upright [frame])
     // with the blurred background, alpha = background share (feathered), premultiplied, to be
-    // drawn over the camera preview. With [farness] (nativePortraitPreviewDepth's result for a
-    // recent frame seen the same way up) the blur grows with distance as in the photo; null =
-    // the full blur everywhere. False while no model is loaded.
-    external fun nativePortraitPreview(frame: Bitmap, overlay: Bitmap, strength: Float, farness: FloatArray?): Boolean
+    // drawn over the camera preview. With [farness] (the farness part of
+    // nativePortraitPreviewDepth's result for a recent frame seen the same way up) the blur grows
+    // with distance as in the photo; null = the full blur everywhere. With [subject] (its subject
+    // part, while the picture has not moved since that frame) that is what stays sharp instead of
+    // what the person network marks. False while no model is loaded.
+    external fun nativePortraitPreview(
+        frame: Bitmap, overlay: Bitmap, strength: Float, farness: FloatArray?, subject: FloatArray?
+    ): Boolean
 
-    // What grades the live blur: how far the background of the small upright [frame] is from
-    // the people in it, as an opaque array for nativePortraitPreview. Runs the depth network
-    // (a few hundred ms). Null without the models or when the depth shows no usable range.
-    external fun nativePortraitPreviewDepth(frame: Bitmap): FloatArray?
+    // What grades the live blur: how far the background of the small upright [frame] is from the
+    // subject, as {width, height, values...} ({0, 0} = no usable range), and when [faceBoxes]
+    // (head boxes found in this frame, normalized {l, t, r, b, ...}; null = none) is empty or the
+    // person network does not mark its main face (a dog's), also what the photo would keep
+    // sharp, appended in the same form (see PreviewDepth.parse). Runs both networks (about a
+    // second on a Pixel 10 Pro XL). Null without the models or when there is neither.
+    external fun nativePortraitPreviewDepth(frame: Bitmap, faceBoxes: FloatArray?): FloatArray?
 
     // How far the picture moved since the previous call, as a fraction of the frame's long side
     // (the fastest-moving part of the frame, so a person moving in a still room counts).
@@ -71,11 +80,14 @@ object NativeVisionBridge {
     // GrabCut) + guided-filter matte + lens bokeh (graded by the depth network's distance,
     // else uniform), applied to [bitmap] in place (PortraitEngine.cpp). [faceBoxes] holds
     // normalized (0..1) {left, top, right, bottom} per face (empty = none found); [strength]
-    // 1.0 ~ f/2.8 (PortraitAperture).
+    // 1.0 ~ f/2.8 (PortraitAperture); [focusX], [focusY] a held tap, normalized (NaN = none):
+    // without a face the subject is what is at that spot's distance.
     // Returns 0 on failure, else bit flags: 1 = done, 2 = the network made the mask,
     // 4 = the blur is graded by depth, 8 = no face, the subject was found by distance
     // (2 | 8 = the network's mask merged with it).
-    external fun nativePortraitBokeh(bitmap: Bitmap, faceBoxes: FloatArray, strength: Float): Int
+    external fun nativePortraitBokeh(
+        bitmap: Bitmap, faceBoxes: FloatArray, strength: Float, focusX: Float, focusY: Float
+    ): Int
 
     // QR codes + EAN/UPC barcodes in [bitmap]. Returns interleaved raw bytes
     // {format0, payload0, format1, payload1, ...} or null; [cornersOut] receives 8

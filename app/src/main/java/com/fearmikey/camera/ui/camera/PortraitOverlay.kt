@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Camera
@@ -47,11 +48,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathData
+import androidx.compose.ui.graphics.vector.group
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -340,6 +346,84 @@ fun PortraitApertureControl(
                     Text(PortraitAperture.label(stops.first()), color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.labelSmall)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Portrait's shutter icon: a person in front of a hatched background (the part that gets
+ * blurred). 24dp viewport; the hatching is clipped to a rounded rectangle that leaves a gap
+ * around the head and above the shoulders. One color, so it takes any tint.
+ */
+val PortraitShutterGlyph: ImageVector by lazy {
+    val ink = SolidColor(Color.Black)
+    ImageVector.Builder(
+        name = "PortraitShutterGlyph",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        group(
+            // One outline (no holes): top corners rounded, the bottom edge follows the
+            // shoulders and loops over the head.
+            clipPathData = PathData {
+                moveTo(4.5f, 3.5f)
+                horizontalLineTo(19.5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 21f, 5f)
+                verticalLineTo(18.2f)
+                curveTo(21f, 16.4f, 17.6f, 15.1f, 14.9f, 14.6f)
+                verticalLineTo(13.26f)
+                arcTo(3.8f, 3.8f, 0f, true, false, 9.1f, 13.26f)
+                verticalLineTo(14.6f)
+                curveTo(6.4f, 15.1f, 3f, 16.4f, 3f, 18.2f)
+                verticalLineTo(5f)
+                arcTo(1.5f, 1.5f, 0f, false, true, 4.5f, 3.5f)
+                close()
+            }
+        ) {
+            // 45° stripes, one every 3.6 units across.
+            path(stroke = ink, strokeLineWidth = 1.3f) {
+                repeat(10) { i ->
+                    val c = 7.2f + 3.6f * i
+                    moveTo(c - 20f, 20f)
+                    lineTo(c - 2f, 2f)
+                }
+            }
+        }
+        // Head.
+        path(fill = ink) {
+            moveTo(14.7f, 10.8f)
+            arcTo(2.7f, 2.7f, 0f, true, true, 9.3f, 10.8f)
+            arcTo(2.7f, 2.7f, 0f, true, true, 14.7f, 10.8f)
+            close()
+        }
+        // Shoulders.
+        path(fill = ink) {
+            moveTo(3.5f, 21f)
+            verticalLineTo(19.9f)
+            curveTo(3.5f, 17.1f, 9.2f, 15.6f, 12f, 15.6f)
+            reflectiveCurveTo(20.5f, 17.1f, 20.5f, 19.9f)
+            verticalLineTo(21f)
+            close()
+        }
+    }.build()
+}
+
+@Preview(name = "Portrait shutter glyph", backgroundColor = 0xFF000000, showBackground = true)
+@Composable
+private fun PortraitShutterGlyphPreview() {
+    Row(
+        Modifier.padding(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // As on the shutter (72dp white disc), and enlarged to check the outline.
+        Box(Modifier.size(72.dp).background(Color.White, CircleShape), contentAlignment = Alignment.Center) {
+            Icon(PortraitShutterGlyph, contentDescription = null, tint = Color.Black, modifier = Modifier.size(24.dp))
+        }
+        Box(Modifier.size(144.dp).background(Color.White, CircleShape), contentAlignment = Alignment.Center) {
+            Icon(PortraitShutterGlyph, contentDescription = null, tint = Color.Black, modifier = Modifier.size(96.dp))
         }
     }
 }

@@ -20,15 +20,21 @@ import java.util.Locale
  */
 class MediaSaver(private val context: Context) {
 
-    /** [userComment]: optional EXIF user comment (Portrait's capture note). */
+    /**
+     * [userComment]: optional EXIF user comment (Portrait's capture note).
+     * [takenAt]: when the photo was taken (epoch ms), used for the file name, MediaStore's
+     * DATE_TAKEN and the EXIF dates. Photos finished in the background should pass their shutter
+     * time, or galleries order them by when they were saved.
+     */
     fun saveJpeg(
         bitmap: Bitmap,
         prefix: String,
         location: Location? = null,
         quality: Int = 95,
         userComment: String? = null,
+        takenAt: Long = System.currentTimeMillis(),
     ): Uri? {
-        val now = System.currentTimeMillis()
+        val now = takenAt
         val name = "${prefix}_" + FILE_DATE.format(Date(now))
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.jpg")
@@ -77,6 +83,12 @@ class MediaSaver(private val context: Context) {
                 exif.setAttribute(ExifInterface.TAG_DATETIME, date)
                 exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, date)
                 exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, date)
+                // EXIF dates have whole seconds; galleries use the sub-second tags to order
+                // photos taken within the same second (e.g. a Portrait pair and the next shot).
+                val subSec = String.format(Locale.US, "%03d", timestamp % 1000)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, subSec)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, subSec)
+                exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, subSec)
                 exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())

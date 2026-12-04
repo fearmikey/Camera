@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.graphics.PointF
 import android.location.Location
 import android.media.MediaActionSound
 import android.os.SystemClock
@@ -44,6 +45,7 @@ import com.fearmikey.camera.domain.model.PortraitAperture
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.ResolutionMode
 import com.fearmikey.camera.domain.model.UserPreferences
+import com.fearmikey.camera.domain.model.ViewfinderExposure
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,6 +93,11 @@ class CameraXProvider(
     @Volatile private var focusRequest = 0
     /** A tap or long-press holds focus/metering on a spot (until cancelFocus or a session restart). */
     private var focusHeld = false
+    /**
+     * Where the held tap or long-press is, normalized in the viewfinder (as passed to [focusAt]);
+     * null without one. Portrait takes the subject at that spot's distance when there is no face.
+     */
+    private var focusPoint: PointF? = null
     /** Long-press lock is on. Read by the preview capture callback, which tracks the lens for it. */
     @Volatile private var focusPinned = false
     /** Long-press lock: lens position (diopters) from the latest preview frame; null until one arrives. */
@@ -116,6 +123,8 @@ class CameraXProvider(
     private var currentPrefs: UserPreferences = UserPreferences()
     private var currentProConfig: ProConfig = ProConfig()
     private var isProMode: Boolean = false
+    /** A photo is being taken with the set (slow) manual shutter; see [withSetShutter]. Main thread. */
+    private var shootingWithSetShutter = false
     /** Written on the main thread, also read by the palm-timer analyzer (analysis thread). */
     @Volatile private var targetRotation: Int = Surface.ROTATION_0
     private var exposureIndex: Int = 0
@@ -507,8 +516,8 @@ class CameraXProvider(
      * Camera2CameraControl replaces the whole set each call, so everything is rebuilt here.
      */
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun applyProConfigLive() {
-        val cam = camera ?: return
+    private fun applyProConfigLive(): com.google.common.util.concurrent.ListenableFuture<Void>? {
+        val cam = camera ?: return null
         val builder = androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
         if (com.fearmikey.camera.domain.model.CameraModes.isVideo(currentMode)) {
             builder.setCaptureRequestOption(
@@ -542,18 +551,36 @@ class CameraXProvider(
             val cfg = currentProConfig
             if (cfg.iso != null || cfg.shutterSpeedNs != null) {
                 // Manual exposure needs both values; fill the missing one with a sane default.
+                val iso = cfg.iso ?: ProConfig.MANUAL_DEFAULT_ISO
+                val shutter = cfg.shutterSpeedNs ?: ProConfig.MANUAL_DEFAULT_SHUTTER_NS
+                // The viewfinder would run at the shutter speed (1/2 s = two frames a second), so
+                // a slow shutter is only shown as its brightness; the shot gets the real one
+                // (withSetShutter).
+                val view = if (shootingWithSetShutter) {
+                    ViewfinderExposure(shutter, iso, null)
+                } else {
+                    val c2 = androidx.camera.camera2.interop.Camera2CameraInfo.from(cam.cameraInfo)
+                    ViewfinderExposure.of(
+                        shutter, iso,
+                        maxIso = c2.getCameraCharacteristic(
+                            android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
+                        )?.upper ?: iso,
+                        maxBoost = c2.getCameraCharacteristic(
+                            android.hardware.camera2.CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE
+                        )?.upper,
+                    )
+                }
                 builder.setCaptureRequestOption(
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE,
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_OFF
                 )
-                builder.setCaptureRequestOption(
-                    android.hardware.camera2.CaptureRequest.SENSOR_SENSITIVITY,
-                    cfg.iso ?: ProConfig.MANUAL_DEFAULT_ISO
-                )
-                builder.setCaptureRequestOption(
-                    android.hardware.camera2.CaptureRequest.SENSOR_EXPOSURE_TIME,
-                    cfg.shutterSpeedNs ?: ProConfig.MANUAL_DEFAULT_SHUTTER_NS
-                )
+                builder.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.SENSOR_SENSITIVITY, view.iso)
+                builder.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.SENSOR_EXPOSURE_TIME, view.shutterNs)
+                view.boost?.let {
+                    builder.setCaptureRequestOption(
+                        android.hardware.camera2.CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it
+                    )
+                }
             }
             cfg.focusDistance?.let {
                 builder.setCaptureRequestOption(
@@ -569,12 +596,54 @@ class CameraXProvider(
                 )
             }
         }
-        try {
+        return try {
             androidx.camera.camera2.interop.Camera2CameraControl.from(cam.cameraControl)
                 .setCaptureRequestOptions(builder.build())
         } catch (e: Exception) {
             Log.w(TAG, "Unable to apply manual controls: ${e.message}")
+            null
         }
+    }
+
+    /**
+     * Runs [shoot] with the manual shutter that was set. The viewfinder only shows a slow
+     * shutter's brightness (see [ViewfinderExposure]); for the photo the stream is switched to
+     * the real exposure, and [setShutterDone] switches it back once the frame is in. The
+     * viewfinder stands still for that long, as it does during any long exposure.
+     */
+    private fun withSetShutter(shoot: () -> Unit) {
+        val shutter = currentProConfig.shutterSpeedNs
+        if (!isProMode || shutter == null || !ViewfinderExposure.isSimulated(shutter) || shootingWithSetShutter) {
+            shoot()
+            return
+        }
+        shootingWithSetShutter = true
+        val applied = applyProConfigLive()
+        var started = false
+        val start = Runnable {
+            if (!started) {
+                started = true
+                shoot()
+            }
+        }
+        if (applied == null) {
+            start.run()
+            return
+        }
+        // Completes with the first frame that carries the new exposure. Never wait on it for
+        // good: a camera that closes meanwhile must not leave the shutter hanging.
+        applied.addListener(start, mainExecutor)
+        scope.launch {
+            delay(shutter / 1_000_000 * 2 + SET_SHUTTER_APPLY_MARGIN_MS)
+            start.run()
+        }
+    }
+
+    /** The photo's frame is in (or failed): the viewfinder gets its fast exposure back. Main thread. */
+    private fun setShutterDone() {
+        if (!shootingWithSetShutter) return
+        shootingWithSetShutter = false
+        applyProConfigLive()
     }
 
     /** Maps a color temperature to the closest standard AWB preset (supported on all devices). */
@@ -638,10 +707,11 @@ class CameraXProvider(
             currentMode == CameraMode.PANORAMA -> {
                 if (!isPanoramaActive) startPanorama({}, onError) else stopPanorama(onSuccess, onError)
             }
-            currentMode == CameraMode.PORTRAIT -> capturePortrait(onSuccess, onError)
+            currentMode == CameraMode.PORTRAIT -> withSetShutter { capturePortrait(onSuccess, onError) }
             currentMode == CameraMode.SLOW_MO -> onError(Exception("Capture photo not supported in Slow Mo mode."))
-            currentPrefs.resolution == ResolutionMode.MP_12 && !isFrontCamera -> captureBinnedPhoto(onSuccess, onError)
-            else -> captureSinglePhoto(onSuccess, onError)
+            currentPrefs.resolution == ResolutionMode.MP_12 && !isFrontCamera ->
+                withSetShutter { captureBinnedPhoto(onSuccess, onError) }
+            else -> withSetShutter { captureSinglePhoto(onSuccess, onError) }
         }
     }
 
@@ -881,7 +951,8 @@ class CameraXProvider(
 
         return CameraHardwareCapabilities(
             isoRange = isoRange,
-            // Cap the slider at 1s: longer exposures make the preview unusable.
+            // Cap the slider at 1s: the viewfinder only shows a slow shutter's brightness
+            // (ViewfinderExposure), but it stands still while the photo itself is exposed.
             shutterSpeedRange = android.util.Range(
                 shutterRange.lower,
                 shutterRange.upper.coerceAtMost(1_000_000_000L).coerceAtLeast(shutterRange.lower)
@@ -1115,6 +1186,7 @@ class CameraXProvider(
         resetFocusHold()
         val request = focusRequest
         focusHeld = true
+        focusPoint = PointF(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
 
         // Fixed-focus cameras (most selfie cameras) only meter the spot: there is no scan to fail.
         val hasAutofocus = camera.cameraInfo.isFocusMeteringSupported(
@@ -1226,6 +1298,7 @@ class CameraXProvider(
     private fun resetFocusHold() {
         focusRequest++
         focusHeld = false
+        focusPoint = null
         focusPinned = false
         pinnedFocusDistance = null
         aeLockPending = false
@@ -1295,6 +1368,7 @@ class CameraXProvider(
 
     private fun captureSinglePhoto(onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
         val capture = imageCapture ?: run {
+            setShutterDone()
             onError(IllegalStateException("Camera not ready"))
             return
         }
@@ -1315,11 +1389,13 @@ class CameraXProvider(
             mainExecutor,
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    setShutterDone()
                     val uri = outputFileResults.savedUri
                     if (uri != null) onSuccess(uri.toString()) else onError(Exception("Image was not saved"))
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    setShutterDone()
                     onError(exception)
                 }
             }
@@ -1336,12 +1412,14 @@ class CameraXProvider(
         maxPixels: Long = Long.MAX_VALUE,
     ) {
         val capture = imageCapture ?: run {
+            setShutterDone()
             onError(IllegalStateException("Camera not ready"))
             return
         }
         val mirror = currentPrefs.mirrorSelfies && isFrontCamera
         capture.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                setShutterDone()
                 scope.launch(Dispatchers.Default) {
                     try {
                         val raw = image.toBitmap()
@@ -1369,6 +1447,7 @@ class CameraXProvider(
             }
 
             override fun onError(exception: ImageCaptureException) {
+                setShutterDone()
                 onError(exception)
             }
         })
@@ -1380,6 +1459,12 @@ class CameraXProvider(
         val keepOriginal = currentPrefs.portraitKeepOriginal
         // How the viewfinder's live blur was keeping up when the shutter was pressed.
         val liveBlurTiming = portraitAnalyzer?.timingNote
+        // A held tap picks the subject when there is no face (a pet beside the middle of the frame).
+        val tapped = focusPoint?.let { viewfinderToPhoto(it) }
+        // Both photos are dated to the shutter, not to when the queue gets to them: dated by save
+        // time, one shot's blurred photo and the next shot's original could share a second and
+        // the gallery would split the pairs.
+        val shutterAt = System.currentTimeMillis()
         captureUprightBitmap(onBitmap = { bitmap ->
             // The frame is in memory, so the camera and the shutter are free again: the photo is
             // blurred and saved behind the next shots, one at a time. Each waiting photo holds
@@ -1395,15 +1480,17 @@ class CameraXProvider(
                     // Both photos record the faces and strength used (PortraitSegmenter.captureNote),
                     // so the original can be re-run through the pipeline off the device.
                     val faces = processor.findPortraitFaces(bitmap)
-                    // The original goes first so the blurred shot is the newest (thumbnail) item.
+                    // The blurred shot is dated 1 ms after the original so it is the newest
+                    // (thumbnail) item of the pair.
                     if (keepOriginal) {
                         mediaSaver.saveJpeg(
                             bitmap, "PORTRAIT_ORIGINAL", location,
-                            userComment = PortraitSegmenter.captureNote(faces, strength)
+                            userComment = PortraitSegmenter.captureNote(faces, strength, focus = tapped),
+                            takenAt = shutterAt,
                         )
                     }
                     val started = SystemClock.elapsedRealtime()
-                    val result = processor.processPortrait(bitmap, faces, strength)
+                    val result = processor.processPortrait(bitmap, faces, strength, tapped)
                     val portrait = result.bitmap
                     val elapsed = SystemClock.elapsedRealtime() - started
                     Log.i(
@@ -1414,7 +1501,10 @@ class CameraXProvider(
                     )
                     val saved = mediaSaver.saveJpeg(
                         portrait, "PORTRAIT", location,
-                        userComment = PortraitSegmenter.captureNote(faces, strength, elapsed, result, liveBlurTiming)
+                        userComment = PortraitSegmenter.captureNote(
+                            faces, strength, elapsed, result, liveBlurTiming, focus = tapped
+                        ),
+                        takenAt = shutterAt + 1,
                     )
                     if (portrait !== bitmap) bitmap.recycle()
                     portrait.recycle()
@@ -1430,8 +1520,24 @@ class CameraXProvider(
         }, onError = onError, maxPixels = PORTRAIT_MAX_PIXELS)
     }
 
+    /**
+     * A viewfinder point (normalized, as [focusAt] gets it) in the upright photo that
+     * [captureUprightBitmap] makes, which is cropped to the viewfinder: the viewfinder shows the
+     * front camera mirrored and stays in portrait, the photo is mirrored only for "Keep selfies
+     * as seen" and turned upright in the world (the analysis frames' [analysisDeviceRotation]).
+     */
+    private fun viewfinderToPhoto(p: PointF): PointF {
+        val x = if (isFrontCamera) 1f - p.x else p.x
+        val r = com.fearmikey.camera.data.engine.analysis.rotateNormalized(
+            android.graphics.RectF(x, p.y, x, p.y), analysisDeviceRotation()
+        )
+        val mirror = currentPrefs.mirrorSelfies && isFrontCamera
+        return PointF(if (mirror) 1f - r.left else r.left, r.top)
+    }
+
     private fun captureBinnedPhoto(onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
         val capture = imageCapture ?: run {
+            setShutterDone()
             onError(IllegalStateException("Camera not ready"))
             return
         }
@@ -1439,6 +1545,7 @@ class CameraXProvider(
 
         capture.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                setShutterDone()
                 scope.launch(Dispatchers.Default) {
                     try {
                         val binned = processor.processPixelBinning(image)
@@ -1460,6 +1567,7 @@ class CameraXProvider(
 
             override fun onError(exception: ImageCaptureException) {
                 Log.e(TAG, "takePicture error: ${exception.message}", exception)
+                setShutterDone()
                 onError(exception)
             }
         })
@@ -1480,6 +1588,8 @@ class CameraXProvider(
         const val AE_SETTLED_FRAMES = 4
         /** Long-press lock: exposure is frozen after this long even if AE never reports converged. */
         const val AE_SETTLE_TIMEOUT_MS = 1500L
+        /** [withSetShutter] shoots after two shutter times plus this, even if the switch is unconfirmed. */
+        const val SET_SHUTTER_APPLY_MARGIN_MS = 500L
         // Panorama analysis stream (4:3). The stitched height is the long side.
         const val PANO_ANALYSIS_W = 1600
         const val PANO_ANALYSIS_H = 1200

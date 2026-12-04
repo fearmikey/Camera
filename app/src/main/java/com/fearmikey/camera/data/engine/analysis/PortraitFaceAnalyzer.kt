@@ -70,10 +70,16 @@ class PortraitFaceFrame(
  * It is hidden the same way while [paused] (a photo being finished needs the cores).
  *
  * Graded blur (when [prepareDepth] is given too): about once a second a third thread runs the
- * capture's depth network on a frame and keeps how far the background is from the people
- * (NativeVisionBridge.nativePortraitPreviewDepth). The overlays in between are graded with
- * that map, so the blur grows with distance as in the photo; until the first one arrives, or
- * when the scene has no usable depth, the blur is uniform.
+ * smaller of the capture's depth networks on a frame and keeps how far the background is from
+ * the people (NativeVisionBridge.nativePortraitPreviewDepth). The overlays in between are
+ * graded with that map, so the blur grows with distance as in the photo; until the first one
+ * arrives, or when the scene has no usable depth, the blur is uniform.
+ *
+ * Pets and things: while no face is in view (or the face found is not backed up by the person
+ * network, like a dog's) the depth thread also works out what the photo would keep sharp (the
+ * subject found by distance), and the overlays use that instead of the people-only network. It fits only while the picture has not moved since its frame, so after
+ * a movement the blur waits for the next depth run, which then starts as soon as the picture
+ * is still.
  *
  * Faces: the framework face detector the capture pipeline uses, on every [FRAME_SKIP]th
  * analysis frame and on a second thread, so the viewfinder shows which people will be kept
@@ -105,8 +111,32 @@ class PortraitFaceAnalyzer(
     /** The analysis frame both results refer to. */
     private class Geometry(val transform: OutputTransform?, val width: Int, val height: Int)
 
-    /** The depth thread's result: valid for frames turned by the same [extra] rotation. */
-    private class Farness(val values: FloatArray, val extra: Int)
+    /**
+     * The depth thread's result for a frame taken at [frameTimeNs]: valid for frames turned by the
+     * same [extra] rotation. [farness] grades the blur (null = no usable range); [subject] (no
+     * person's face was in view) is what the photo would keep sharp, null if none.
+     */
+    private class PreviewDepth(
+        val farness: FloatArray?,
+        val subject: FloatArray?,
+        val extra: Int,
+        val frameTimeNs: Long,
+    ) {
+        companion object {
+            /** Splits nativePortraitPreviewDepth's {w, h, farness...}[{w, h, subject...}]. */
+            fun parse(values: FloatArray, extra: Int, frameTimeNs: Long): PreviewDepth? {
+                if (values.size < 2) return null
+                val farEnd = 2 + values[0].toInt() * values[1].toInt()
+                if (farEnd > values.size) return null
+                val farness = if (farEnd > 2) values.copyOfRange(0, farEnd) else null
+                val subject = if (values.size > farEnd + 2) {
+                    val end = farEnd + 2 + values[farEnd].toInt() * values[farEnd + 1].toInt()
+                    if (end == values.size) values.copyOfRange(farEnd, end) else null
+                } else null
+                return PreviewDepth(farness, subject, extra, frameTimeNs)
+            }
+        }
+    }
 
     private val blurWorker = LatestOnlyWorker("PortraitBlur")
     private val faceWorker = LatestOnlyWorker("PortraitFaces")
@@ -148,7 +178,7 @@ class PortraitFaceAnalyzer(
     @Volatile
     private var firstOverlayDone = false
     @Volatile
-    private var farness: Farness? = null
+    private var depth: PreviewDepth? = null
     @Volatile
     private var depthExtra = -1
     @Volatile
@@ -189,7 +219,8 @@ class PortraitFaceAnalyzer(
         // Depth: after the first overlay (the blur thread's start-up comes first), then at
         // most every so often, and at once when the phone was turned (the old map is for
         // frames seen the other way up).
-        val wantDepth = live && prepareDepth != null && firstOverlayDone && depthWorker.idle &&
+        // Not while the picture moves: that map would not fit the frames after it.
+        val wantDepth = live && !moving && prepareDepth != null && firstOverlayDone && depthWorker.idle &&
             (SystemClock.elapsedRealtime() >= nextDepthAtMs || depthExtra != extra)
         if (!wantBlur && !wantFaces && !wantDepth) return
 
@@ -208,7 +239,11 @@ class PortraitFaceAnalyzer(
             }
             if (wantDepth) {
                 val small = raw.uprightCopy(DEPTH_MAX_SIDE, rotation + extra)
-                if (!depthWorker.submit { estimateDepth(small, extra) }) small.recycle()
+                val frameTimeNs = image.imageInfo.timestamp
+                // The latest heads, turned like the depth frame (the face thread found them in
+                // such an upright copy and turned them back by `extra` for the viewfinder).
+                val heads = synchronized(lock) { faces }.map { if (extra == 0) it else rotateNormalized(it, extra) }
+                if (!depthWorker.submit { estimateDepth(small, extra, frameTimeNs, heads) }) small.recycle()
             }
             if (wantFaces) {
                 val upright = raw.uprightCopy(MAX_SIDE, rotation + extra)
@@ -253,6 +288,8 @@ class PortraitFaceAnalyzer(
     /** Analysis thread: the overlays of frames up to [frameTimeNs] are not to be shown. */
     private fun markUnsteady(frameTimeNs: Long) {
         lastUnsteadyFrameNs = frameTimeNs
+        // A subject by depth no longer fits: the next depth run starts once the picture is still.
+        if (depth?.subject != null) nextDepthAtMs = 0L
         synchronized(lock) {
             if (closed || !blurShown) return
             blurShown = false
@@ -271,19 +308,28 @@ class PortraitFaceAnalyzer(
         depthWorker.shutdown()
     }
 
-    /** Depth thread: how far the background of [small] (recycled here) is from the people. */
-    private fun estimateDepth(small: Bitmap, extra: Int) {
+    /**
+     * Depth thread: how far the background of [small] (recycled here, taken at [frameTimeNs]) is
+     * from the subject, and without a person's face among [heads] (normalized to [small]) also
+     * what that subject is.
+     */
+    private fun estimateDepth(small: Bitmap, extra: Int, frameTimeNs: Long, heads: List<RectF>) {
         val started = SystemClock.elapsedRealtime()
         val values = try {
             if (!depthPrepared) {
                 depthPrepared = true
                 prepareDepth?.invoke()
             }
-            NativeVisionBridge.nativePortraitPreviewDepth(small)
+            val boxes = if (heads.isEmpty()) null else FloatArray(heads.size * 4).also { b ->
+                heads.forEachIndexed { i, h ->
+                    b[i * 4] = h.left; b[i * 4 + 1] = h.top; b[i * 4 + 2] = h.right; b[i * 4 + 3] = h.bottom
+                }
+            }
+            NativeVisionBridge.nativePortraitPreviewDepth(small, boxes)
         } finally {
             small.recycle()
         }
-        farness = values?.let { Farness(it, extra) }
+        depth = values?.let { PreviewDepth.parse(it, extra, frameTimeNs) }
         depthExtra = extra
         // Rest a few times as long as it took: the depth network shares the cores with the
         // per-frame work, which matters more.
@@ -322,9 +368,23 @@ class PortraitFaceAnalyzer(
         val started = SystemClock.elapsedRealtime()
         val startedNs = SystemClock.elapsedRealtimeNanos()
         val overlay = Bitmap.createBitmap(small.width, small.height, Bitmap.Config.ARGB_8888)
+        val current = depth?.takeIf { it.extra == extra }
+        // Without a person's face, the subject by depth is what the photo keeps sharp (the
+        // depth run only returns one then); it fits while nothing has moved since its frame.
+        // A stale one: no overlay until the next depth run.
+        val subject = current?.subject?.takeIf { current.frameTimeNs > lastUnsteadyFrameNs }
+        if (current?.subject != null && subject == null) {
+            small.recycle()
+            overlay.recycle()
+            synchronized(lock) {
+                if (closed || !blurShown) return
+                blurShown = false
+                publishLocked()
+            }
+            return
+        }
         val ok = try {
-            val far = farness?.takeIf { it.extra == extra }?.values
-            NativeVisionBridge.nativePortraitPreview(small, overlay, blurStrength(), far)
+            NativeVisionBridge.nativePortraitPreview(small, overlay, blurStrength(), current?.farness, subject)
         } finally {
             small.recycle()
         }

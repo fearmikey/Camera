@@ -41,10 +41,11 @@ class NightStacker(val width: Int, val height: Int, val longExposure: Boolean = 
     /**
      * Produces the merged, upright image. [minGain] is exposure the sensor settings could not
      * reach, applied in linear light with a highlight roll-off. Night additionally brightens
-     * dark scenes automatically; Long exposure keeps the metered brightness. Returns null if no
-     * frame was accepted.
+     * dark scenes automatically, by at most [maxGain] (what the collected light supports, see
+     * NightExposure.MAX_SENSITIVITY); Long exposure keeps the metered brightness. Returns null
+     * if no frame was accepted.
      */
-    fun finish(rotationDegrees: Int, minGain: Float = 1f): Bitmap? {
+    fun finish(rotationDegrees: Int, minGain: Float = 1f, maxGain: Float = Float.MAX_VALUE): Bitmap? {
         if (ptr == 0L || frameCount == 0) return null
         val swap = rotationDegrees % 180 != 0
         val out = Bitmap.createBitmap(
@@ -52,7 +53,7 @@ class NightStacker(val width: Int, val height: Int, val longExposure: Boolean = 
             if (swap) width else height,
             Bitmap.Config.ARGB_8888
         )
-        return if (NativeVisionBridge.nativeNightFinish(ptr, out, rotationDegrees, minGain)) {
+        return if (NativeVisionBridge.nativeNightFinish(ptr, out, rotationDegrees, minGain, maxGain)) {
             out
         } else {
             out.recycle()

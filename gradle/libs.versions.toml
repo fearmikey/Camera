@@ -11,6 +11,7 @@ composeBom = "2024.04.01"
 camerax = "1.3.1"
 datastore = "1.2.1"
 opencv = "4.12.0"
+onnxruntime = "1.32.0"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -40,6 +41,10 @@ androidx-camera-extensions = { module = "androidx.camera:camera-extensions", ver
 
 # OpenCV (official build on Maven Central, includes prefab native module)
 opencv = { module = "org.opencv:opencv", version.ref = "opencv" }
+
+# ONNX Runtime (MIT, official build on Maven Central; no prefab module: app/build.gradle.kts
+# unpacks its native library and C/C++ headers for CMake)
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

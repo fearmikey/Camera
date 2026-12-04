@@ -1,0 +1,4 @@
+• Portrait: sharper depth (Depth Anything V2), better with pets and objects; hold a tap to pick the subject
+• Night: brighter dark rooms in about 3 seconds
+• Slow manual shutters keep the viewfinder smooth
+• Portrait shutter icon; settings sheet opens at full height

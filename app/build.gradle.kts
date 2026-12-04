@@ -6,7 +6,7 @@ plugins {
 
 // Optional per-ABI builds (e.g. for F-Droid): ./gradlew assembleRelease -PabiFilter=arm64-v8a
 // Each ABI gets a distinct versionCode (base * 10 + n) so they can be published side by side.
-val baseVersionCode = 16
+val baseVersionCode = 17
 val abiVersionOffsets = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86" to 3, "x86_64" to 4)
 val abiFilter: String? = providers.gradleProperty("abiFilter").orNull?.also {
     require(it in abiVersionOffsets) { "Unknown abiFilter '$it'. Use one of ${abiVersionOffsets.keys}" }
@@ -21,7 +21,7 @@ android {
         minSdk = 31
         targetSdk = 35
         versionCode = abiFilter?.let { baseVersionCode * 10 + abiVersionOffsets.getValue(it) } ?: baseVersionCode
-        versionName = "1.2.6"
+        versionName = "1.2.7"
 
         abiFilter?.let { ndk { abiFilters += it } }
 
@@ -65,6 +65,13 @@ android {
         }
     }
 
+    // ONNX Runtime's native library, unpacked from its AAR (see unpackOnnxRuntime below).
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(layout.buildDirectory.dir("onnxruntime/jni"))
+        }
+    }
+
     // Portrait's ONNX models are read through a file descriptor straight into native memory
     // (ImageProcessor.readAssetDirect), which needs them stored, not deflated; the weights
     // barely compress anyway.
@@ -96,6 +103,30 @@ tasks.whenTaskAdded {
     if (name.contains("ArtProfile")) enabled = false
 }
 
+// ONNX Runtime (MIT, Maven Central) runs Portrait's depth network (PortraitDepthNet.cpp). Its AAR
+// has no prefab module, so its native library and C/C++ headers are unpacked into
+// build/onnxruntime: CMake links against jni/<abi>/libonnxruntime.so and includes headers/ from
+// there (inside the repo, so the reproducibility prefix map in CMakeLists.txt covers the path),
+// and the library is packaged from there (sourceSets above). The AAR's Java API and its JNI
+// wrapper (libonnxruntime4j_jni.so) are not used and not packaged.
+val onnxRuntimeAar: Configuration by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val unpackOnnxRuntime by tasks.registering(Sync::class) {
+    from({ zipTree(onnxRuntimeAar.singleFile) }) {
+        include("headers/**", "jni/*/libonnxruntime.so")
+    }
+    into(layout.buildDirectory.dir("onnxruntime"))
+}
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("buildCMake") ||
+        (name.startsWith("merge") && name.endsWith("JniLibFolders"))
+    ) {
+        dependsOn(unpackOnnxRuntime)
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
@@ -118,6 +149,9 @@ dependencies {
 
     // OpenCV (Apache-2.0, Maven Central) - native code consumed via prefab
     implementation(libs.opencv)
+
+    // ONNX Runtime (MIT, Maven Central) - only the AAR file, unpacked by unpackOnnxRuntime
+    onnxRuntimeAar("${libs.onnxruntime.android.get()}@aar")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

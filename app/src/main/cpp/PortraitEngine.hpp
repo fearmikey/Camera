@@ -28,6 +28,9 @@ struct Stats {
     // field at its distance cover (intersection over union; -1 when not compared). Below a half
     // the network's guess was dropped and the depth alone decided.
     double networkDepthAgreement = -1.0;
+    bool trimmed = false;     // with faces: parts of the network's mask far behind them were dropped
+    bool facesIgnored = false; // faces given, but the network did not mark the main one: with depth
+                               // they were treated as no person's (a dog's face) and faces is 0
     bool graded = false;      // the blur was graded by distance from disparity (else uniform)
     double noiseSigma = 0.0;  // estimated sensor noise re-applied to the blurred background
     double subjectArea = 0.0; // fraction of the frame kept sharp
@@ -56,10 +59,15 @@ struct Stats {
 //           same area, and the two are then merged; else the distance most of the middle of
 //           the frame is at), sharp within a depth of field around it and fading out where
 //           the distance changes gradually, as a lens renders the ground at a subject's feet.
+//           With faces, the network's parts far behind them (ceiling-fan blades) are dropped;
+//           faces the network does not mark are ignored, as no person's (Stats::facesIgnored).
+//  focusPoint optional: a held tap (normalized, 0..1). Without faces the subject is what is
+//           at that spot's distance and joined to it, instead of the middle of the frame's
+//           (the network's guess still sets it when the guess covers the spot).
 // Throws cv::Exception on OpenCV failure.
 void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float strength,
                  Stats* stats = nullptr, cv::Mat* alphaOut = nullptr, const cv::Mat* subjectProb = nullptr,
-                 const cv::Mat* disparity = nullptr);
+                 const cv::Mat* disparity = nullptr, const cv::Point2f* focusPoint = nullptr);
 
 // Live viewfinder preview of the effect, cheap enough to run on every analysis frame: fills
 // `overlay` (CV_8UC4, the size of `rgba`) with a blurred copy of the small RGBA frame whose
@@ -87,6 +95,21 @@ void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float
 //  frameSize   the frame's size (only its shape matters).
 // Empty when the depth shows no usable range (see renderBokeh's disparity).
 cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize);
+
+// What the photo would keep sharp when nobody's face is in the frame (a pet, a thing): the
+// subject found by distance as renderBokeh finds it without faces (subjectProb's guess merged
+// when it agrees with the depth), 0..1 (CV_32F, the overlay's mask size), for
+// renderPreviewOverlay's subjectProb in place of the people-only network's. Like the farness
+// it comes from a frame some time back, so it only fits while the picture has not moved.
+//  rgba        the frame (CV_8UC4).
+//  subjectProb person probability of the same frame (may be empty).
+//  disparity   portrait::previewDisparity of that frame.
+//  faces       normalized head boxes found in that frame: with any, only when the network does
+//              not mark the main one (the photo ignores such faces, see Stats::facesIgnored),
+//              else empty.
+// Empty when the depth shows no subject.
+cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv::Mat& disparity,
+                       const std::vector<cv::Rect2f>& faces = {});
 
 // How far the picture moved between the previous frame given with this `state` and `rgba`
 // (CV_8UC4, any size from 64 px), as a fraction of the frame's long side: the fastest-moving

@@ -5,15 +5,15 @@ A free and open-source Android camera app with computational photography that ru
 ## Features
 
 - **Photo**: GPU pixel binning for clean ~12 MP shots, or full sensor resolution.
-- **Night**: long-exposure metering, then a burst of 8–20 hand-holdable manual exposures (up to 1/8 s each with OIS, 1/15 s without) that are aligned to sub-pixel precision and averaged, then brightened by up to 5 EV in linear light to a bright, contrasty night-mode look (measured black point, highlights rolled off in their own color, contrast curve), cleaned of chroma noise, sharpened and dithered from a 16-bit merge (no banding). The viewfinder stays live during the capture with a "Hold still" prompt, an aim guide, a countdown and a stop button that finishes early with the frames taken so far. **Auto Night** (flash setting) uses it automatically for Photo-mode shots in the dark.
+- **Night**: long-exposure metering and a test frame that raises the exposure where auto-exposure has run out (a dark room), then a burst of 6–12 manual exposures taking about 3 seconds (up to 1/8 s each with OIS, 1/15 s without, and up to 1/3 s in the dark) that are aligned to sub-pixel precision and averaged, then brightened by up to 5 EV in linear light to a bright, contrasty night-mode look (measured black point, highlights rolled off in their own color, contrast curve), cleaned of chroma noise, sharpened and dithered from a 16-bit merge (no banding). The viewfinder stays live during the capture with a "Hold still" prompt, an aim guide, a countdown and a stop button that finishes early with the frames taken so far. **Auto Night** (flash setting) uses it automatically for Photo-mode shots in the dark.
 - **HDR** (photo option): deterministic -2/0/+2 EV manual exposure bracket, aligned and merged with Mertens exposure fusion.
 - **Long exposure**: handheld, ~2 s of back-to-back base-ISO frames (16–32) aligned and averaged in linear light for silky water, with bright light trails recovered from clipped highlights.
 - **Time lapse**: speeds up 15x (one frame every half second, played at 30 fps).
-- **Portrait**: starts at a flattering 2x on the rear camera (1x/2x, pinch 1–3x) and at the full selfie view on the front (.7x/1x), a live preview of the background blur in the viewfinder with face brackets and framing hints, face-priority focus/exposure, and an adjustable blur (ƒ/1.4–ƒ/16). The shutter is free again right after a shot while the photo is finished in the background. A small on-device person-segmentation network (PP-HumanSeg, run with OpenCV) finds the people, with a face-seeded OpenCV GrabCut segmentation as the fallback; a guided filter snaps the cut-out to hair and edges, and the background gets a lens-style disc blur with glowing highlights and matched grain, graded by distance with an on-device depth estimate (MiDaS small): things near the subject are blurred less than things far behind. Optionally keeps the unblurred original.
+- **Portrait**: starts at a flattering 2x on the rear camera (1x/2x, pinch 1–3x) and at the full selfie view on the front (.7x/1x), a live preview of the background blur in the viewfinder with face brackets and framing hints, face-priority focus/exposure, and an adjustable blur (ƒ/1.4–ƒ/16). The shutter is free again right after a shot while the photo is finished in the background. A small on-device person-segmentation network (PP-HumanSeg, run with OpenCV) finds the people, with a face-seeded OpenCV GrabCut segmentation as the fallback; a guided filter snaps the cut-out to hair and edges, and the background gets a lens-style disc blur with glowing highlights and matched grain, graded by distance with an on-device depth estimate (Depth Anything V2 Small, run with ONNX Runtime): things near the subject are blurred less than things far behind. Pets and things work too: without a face, the depth estimate picks out the subject (tap and hold to choose it), and the viewfinder previews which one. Optionally keeps the unblurred original.
 - **Panorama**: tap and sweep; image-tracked cylindrical capture with a live 360° preview strip and level guide, auto-stop at a full circle, and a native C++ stitcher (focal self-calibration, pairwise refinement, drift leveling, gain matching, min-cost seams, multi-band blending).
 - **Video** with audio, pause/resume and snapshots. **QuickTake**: long-press the shutter in Photo mode.
 - **Slow motion** on devices with constrained high-speed capture: 1/4x (120 fps) or 1/8x (240 fps) where supported, with a live viewfinder while recording; files play back in slow motion in any player.
-- **Manual controls**: a tool row with exposure compensation, ISO and shutter (logarithmic dials), manual focus and white-balance presets; each tool opens a sliding tick dial above the shutter. Applied live without restarting the camera.
+- **Manual controls**: a tool row with exposure compensation, ISO and shutter (logarithmic dials), manual focus and white-balance presets; each tool opens a sliding tick dial above the shutter. Applied live without restarting the camera; shutter speeds slower than 1/30 s keep the viewfinder smooth and show their brightness, and only the photo uses the long exposure.
 - **Tap to focus**: tap the viewfinder to focus and expose for that spot; a small marker shows the focus is held until you turn the camera away. If nothing sharp is found, the spot is still used for exposure and autofocus carries on.
 - **AE/AF lock**: long-press the viewfinder to lock focus and exposure, then recompose. Tap the "AE/AF lock" label or anywhere else to release it.
 - **Brightness slider**: tap to focus, then drag the sun icon up or down.
@@ -36,7 +36,7 @@ Compose UI -> `CameraViewModel` (StateFlow) -> `HybridCaptureEngine`, which rout
 - `CameraXProvider`: preview, standard/binned/portrait photos, video, panorama, palm-timer analysis.
 - `Camera2Provider`: Night, HDR, RAW and slow motion. CameraX is released for these and restored afterwards.
 
-Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR via prefab. Portrait's segmentation and depth models (`app/src/main/assets/models/`, see `NOTICE.txt` there) are run by OpenCV's DNN module; there is no separate ML runtime.
+Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR via prefab, and ONNX Runtime from its official Maven Central AAR (unpacked by the Gradle build, which has no prefab module for it). Portrait's models (`app/src/main/assets/models/`, see `NOTICE.txt` there): the segmentation is run by OpenCV's DNN module, the depth estimate by ONNX Runtime.
 
 `tools/portrait-harness` runs the Portrait pipeline on a desktop, on synthetic scenes and on your own test photos (see its README).
 
@@ -58,9 +58,10 @@ All runtime dependencies are free software:
 |---|---|
 | AndroidX (Compose, CameraX, DataStore, Lifecycle) | Apache-2.0 |
 | OpenCV 4.12 (`org.opencv:opencv`, Maven Central) | Apache-2.0 |
+| ONNX Runtime 1.32 (`com.microsoft.onnxruntime:onnxruntime-android`, Maven Central; native library only) | MIT |
 | Kotlin stdlib / coroutines | Apache-2.0 |
 | PP-HumanSeg person-segmentation model (`human_segmentation_pphumanseg_2023mar.onnx` from the [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg), ported from PaddleHub) | Apache-2.0 |
-| MiDaS v2.1 small depth model (`model-small.onnx` from [isl-org/MiDaS](https://github.com/isl-org/MiDaS), shipped as `midas_v21_small_256.onnx`) | MIT |
+| Depth Anything V2 Small depth model ([DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2), the ONNX export from [onnx-community](https://huggingface.co/onnx-community/depth-anything-v2-small) unchanged, shipped as `depth_anything_v2_small.onnx`) | Apache-2.0 |
 
 ## Building
 

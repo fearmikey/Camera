@@ -2,6 +2,7 @@ package com.fearmikey.camera.data.engine.processing
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.PointF
 import android.graphics.RectF
 import android.util.Log
 import androidx.camera.core.ImageProxy
@@ -36,7 +37,7 @@ private fun readAssetDirect(context: Context, path: String): ByteBuffer =
  *  - Night mode stacking ([NightStacker], OpenCV)
  *  - HDR exposure fusion (OpenCV Mertens)
  *  - Portrait background blur ([PortraitSegmenter]: OpenCV DNN person segmentation or GrabCut,
- *    lens bokeh graded by an OpenCV DNN depth estimate)
+ *    lens bokeh graded by an ONNX Runtime depth estimate)
  */
 class ImageProcessor(
     private val context: Context,
@@ -95,19 +96,24 @@ class ImageProcessor(
     /** Loads Portrait's segmentation model if it isn't yet (off the main thread). */
     fun preparePortrait() = portraitSegmenter.prepare()
 
-    /** Likewise for Portrait's depth model (the live blur's grading; shots load it themselves). */
-    fun preparePortraitDepth() = portraitSegmenter.prepareDepth()
+    /** Likewise for the live blur's smaller depth model (its grading; shots load their own). */
+    fun preparePortraitDepth() = portraitSegmenter.preparePreviewDepth()
 
     /** Head boxes (normalized, largest first) of the people Portrait keeps sharp in [bitmap]. */
     fun findPortraitFaces(bitmap: Bitmap): List<RectF> = portraitSegmenter.findFaces(bitmap)
 
     /**
      * Applies portrait background blur around [faces] (from [findPortraitFaces]) at [strength]
-     * (1.0 ~ f/2.8, see PortraitAperture). The result's bitmap may be [baseBitmap] itself
-     * (modified in place).
+     * (1.0 ~ f/2.8, see PortraitAperture); [focus] is a held tap (normalized in [baseBitmap]),
+     * which picks the subject when there is no face. The result's bitmap may be [baseBitmap]
+     * itself (modified in place).
      */
-    fun processPortrait(baseBitmap: Bitmap, faces: List<RectF>, strength: Float = 1f): PortraitSegmenter.Result =
-        portraitSegmenter.applyBokeh(baseBitmap, faces, strength)
+    fun processPortrait(
+        baseBitmap: Bitmap,
+        faces: List<RectF>,
+        strength: Float = 1f,
+        focus: PointF? = null,
+    ): PortraitSegmenter.Result = portraitSegmenter.applyBokeh(baseBitmap, faces, strength, focus)
 
     private companion object {
         const val TAG = "ImageProcessor"

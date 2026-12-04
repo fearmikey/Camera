@@ -9,8 +9,12 @@ phone. It is not part of the Android build.
 tools/portrait-harness/run.sh
 ```
 
-needs `cmake`, a C++17 compiler and the OpenCV 4 development files (Debian/Ubuntu:
-`libopencv-dev`). It builds into `build/`, then:
+needs `cmake`, a C++17 compiler, the OpenCV 4 development files (Debian/Ubuntu:
+`libopencv-dev`) and ONNX Runtime 1.32.0, the version the app uses, for the depth network: its
+library from the Python wheel (`pip install onnxruntime==1.32.0`; `run.sh` finds
+`onnxruntime/capi/libonnxruntime.so.1.32.0` through `python3`, or set `ORT_LIBRARY` to it) and
+the headers that `./gradlew :app:unpackOnnxRuntime` (part of every app build) unpacks into
+`app/build/onnxruntime/headers`. It builds into `build/`, then:
 
 1. runs two synthetic 12 MP scenes with a known subject mask and fails if the matte gets
    worse than the limits in `synthetic.cpp` (drawn figures, which the network does not
@@ -21,7 +25,13 @@ needs `cmake`, a C++17 compiler and the OpenCV 4 development files (Debian/Ubunt
    - `<name>_result.jpg`: the blurred photo at full resolution;
    - `<name>_alpha.png`: the subject matte;
    - `<name>_preview.jpg`: the live viewfinder preview of that frame (the low-resolution
-     blur overlay the app draws over the camera preview, here over the same small frame).
+     blur overlay the app draws over the camera preview, here over the same small frame;
+     without a face it keeps the subject found by distance sharp, as the app does);
+3. writes each photo's mask kind and kept-sharp share to `out/summary.txt` and, if there is
+   an `out/baseline.txt`, lists the photos whose share moved by 3 or more percentage points
+   (`PORTRAIT_BASELINE_POINTS`) or whose mask kind changed. Save a run as the baseline with
+   `cp out/summary.txt out/baseline.txt` before changing the pipeline, then look at the
+   listed photos' sheets after the change.
 
 `build/`, `out/` and `photos/` are git-ignored. Test photos are personal: keep them out of
 the repository.
@@ -71,12 +81,18 @@ runs without any, and `--strength 2` overrides the blur (1.0 is f/2.8, 2.0 is f/
 `--no-model` skips the segmentation network, so GrabCut makes the mask as it does when the
 network finds no person, and `--model file.onnx` tries another model with the same input
 and output layout. `--no-depth` skips the depth network, so the blur is uniform, and
-`--depth-model file.onnx` tries another one. Each photo's line says what made its mask
+`--depth-model file.onnx` tries another one with the same input (`pixel_values`, any square
+size a multiple of 14; it is run at 518 and, for the live preview, 266). `--focus x,y` (normalized)
+acts as a held tap: without a face the subject is what is at that spot's distance (the app
+records a held tap as `focus=` in the note, which the harness reads). Each photo's line says what made its mask
 (`network`: the person network confirmed by a face; `network + depth` or `depth`: no face,
 so the subject is what is at the distance in focus, with or without the network's guess
 merged in; `GrabCut`) and whether the blur was graded by depth. Two more lines say how sure
 the person network was of what it marked and, without a face, how much of the same area its
-guess and the depth of field cover (under 50% the guess is dropped).
+guess and the depth of field cover (under 50% the guess is dropped). With faces, a line says
+when parts of the person mask far behind them (ceiling-fan blades) were dropped, and another
+when the person network did not mark the face, so it was ignored and the photo treated as
+faceless (a face the detector found on a dog or a shelf).
 
 A photo without a face is the case to test with pets and things: `--no-faces` on a photo of
 a person shows what happens when the phone's face detector misses the face.

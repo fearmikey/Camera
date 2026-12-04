@@ -14,8 +14,18 @@ add_library(panorama_engine SHARED
         panorama_jni.cpp
         vision_jni.cpp)
 
+# ONNX Runtime (MIT) runs Portrait's depth network. Its Maven Central AAR has no prefab module:
+# app/build.gradle.kts (unpackOnnxRuntime) unpacks the library and headers into app/build, which
+# runs before this is configured. The headers are added to our target directly (not as the
+# imported target's interface), so configuring before the first unpack (an IDE sync) still works.
+set(ORT_DIR "${CMAKE_SOURCE_DIR}/../../../build/onnxruntime")
+add_library(onnxruntime SHARED IMPORTED)
+set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${ORT_DIR}/jni/${ANDROID_ABI}/libonnxruntime.so")
+target_include_directories(panorama_engine PRIVATE "${ORT_DIR}/headers")
+
 target_link_libraries(panorama_engine
         OpenCV::opencv_java4
+        onnxruntime
         android
         log
         jnigraphics)

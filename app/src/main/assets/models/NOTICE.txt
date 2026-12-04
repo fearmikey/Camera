@@ -1,4 +1,5 @@
-Models used by Portrait mode. Both are run on the device with OpenCV's DNN module.
+Models used by Portrait mode, run on the device: the person segmentation with OpenCV's DNN
+module, the depth estimation with ONNX Runtime (license below).
 
 human_segmentation_pphumanseg_2023mar.onnx
   PP-HumanSeg person segmentation, from the OpenCV Zoo
@@ -7,30 +8,40 @@ human_segmentation_pphumanseg_2023mar.onnx
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
   SHA-256: 552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24
 
-midas_v21_small_256.onnx
-  MiDaS v2.1 small monocular depth estimation: model-small.onnx from the v2_1 release of
-  https://github.com/isl-org/MiDaS, unmodified.
-  SHA-256: 2d8c6cb8f415229daf1eb041024208e2608c9f98e17c81cc7c6ecb449c56fd58
-  License:
+depth_anything_v2_small.onnx (photos at 518 x 518, the viewfinder's live blur at 266 x 266)
+  Depth Anything V2 Small monocular relative depth estimation
+  (https://github.com/DepthAnything/Depth-Anything-V2, weights
+  https://huggingface.co/depth-anything/Depth-Anything-V2-Small; the Small model is the
+  Apache-2.0 one, the larger ones are not used).
+  Unmodified copy of onnx/model.onnx of
+  https://huggingface.co/onnx-community/depth-anything-v2-small
+  at revision 4472b7362082ad9968fee890ca0f1e5aca36b93d.
+  SHA-256: afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c
+  License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
 
-MIT License
+ONNX Runtime 1.32.0 (com.microsoft.onnxruntime:onnxruntime-android, Maven Central;
+https://github.com/microsoft/onnxruntime), whose native library libonnxruntime.so is part of
+this app. The third-party components it contains and their licenses are listed in
+https://github.com/microsoft/onnxruntime/blob/v1.32.0/ThirdPartyNotices.txt
 
-Copyright (c) 2019 Intel ISL (Intel Intelligent Systems Lab)
+  MIT License
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+  Copyright (c) Microsoft Corporation
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

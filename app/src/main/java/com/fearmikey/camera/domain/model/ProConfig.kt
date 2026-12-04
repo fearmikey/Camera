@@ -2,6 +2,7 @@ package com.fearmikey.camera.domain.model
 
 import android.util.Range
 import androidx.compose.runtime.Immutable
+import kotlin.math.roundToInt
 
 /** Manual capture overrides. A null field means "auto". */
 @Immutable
@@ -20,6 +21,40 @@ data class ProConfig(
         /** Fills in the missing half of a manual exposure (both engines use the same values). */
         const val MANUAL_DEFAULT_ISO = 400
         const val MANUAL_DEFAULT_SHUTTER_NS = 16_666_666L // 1/60 s
+    }
+}
+
+/**
+ * What the viewfinder exposes with while a manual shutter is set. A stream can't deliver frames
+ * faster than its exposure time, so a 1/2 s shutter on the viewfinder means two frames a second.
+ * Past [MAX_SHUTTER_NS] the viewfinder therefore keeps a short exposure and makes up the
+ * brightness with gain: ISO first, then the ISP's post-RAW [boost] (100 = none) where the camera
+ * has one. The photo itself is taken with the shutter and ISO that were set. Where the gain runs
+ * out (a long shutter at a high ISO) the viewfinder is darker than the photo will be.
+ */
+data class ViewfinderExposure(
+    val shutterNs: Long,
+    val iso: Int,
+    /** Post-RAW boost to request; null = leave it alone (not needed or not supported). */
+    val boost: Int?,
+) {
+    companion object {
+        /** 1/30 s: the viewfinder never drops below ~30 frames a second. */
+        const val MAX_SHUTTER_NS = 33_333_333L
+
+        /** The set shutter is too slow for the viewfinder, which shows a brightness match instead. */
+        fun isSimulated(shutterNs: Long): Boolean = shutterNs > MAX_SHUTTER_NS
+
+        /** [maxBoost]: upper end of the camera's post-RAW boost range, null without that control. */
+        fun of(shutterNs: Long, iso: Int, maxIso: Int, maxBoost: Int?): ViewfinderExposure {
+            if (!isSimulated(shutterNs)) return ViewfinderExposure(shutterNs, iso, null)
+            val wanted = iso.toDouble() * shutterNs / MAX_SHUTTER_NS
+            val viewIso = wanted.coerceAtMost(maxOf(maxIso, iso).toDouble()).toInt()
+            val boost = maxBoost?.takeIf { it > 100 }?.let { max ->
+                (wanted / viewIso * 100).roundToInt().coerceIn(100, max)
+            }
+            return ViewfinderExposure(MAX_SHUTTER_NS, viewIso, boost)
+        }
     }
 }
 
