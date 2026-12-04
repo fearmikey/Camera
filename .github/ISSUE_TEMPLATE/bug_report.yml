@@ -1,0 +1,119 @@
+name: Bug report
+description: Something in Camera does not work as it should
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Camera bugs often depend on the phone and its camera driver, so the device details below matter.
+
+        Before you attach photos, videos or logs, remove anything personal. Photos can carry your location in their metadata.
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: Shown near the bottom of the app's settings ("Version ...") and in Android's app info.
+      placeholder: "1.2.7"
+    validations:
+      required: true
+  - type: dropdown
+    id: install-source
+    attributes:
+      label: Installed from
+      options:
+        - F-Droid
+        - APK from the GitHub release
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Manufacturer and model.
+      placeholder: "Xiaomi Redmi Note 13 Pro 5G"
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version and ROM
+      placeholder: "Android 15, LineageOS 22.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where does it happen?
+      description: Pick every mode or area that is affected.
+      multiple: true
+      options:
+        - Photo
+        - Photo with HDR
+        - Night
+        - Portrait
+        - Panorama
+        - Long exposure
+        - Video
+        - Slow motion
+        - Time lapse
+        - Manual controls
+        - RAW + JPEG
+        - Code scanner
+        - Settings
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: lens
+    attributes:
+      label: Camera and zoom
+      description: Rear or front, and the zoom level if it matters.
+      placeholder: "Rear, 1x"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you saw, including any message the app showed. A screenshot or screen recording helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Photo and turn HDR on
+        2. Take a photo
+        3. The processing overlay stays for 30 seconds, then "Capture failed"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect instead?
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time
+        - Often
+        - Sometimes
+        - Once
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Optional, but the fastest way to a fix for crashes and failed captures. With the phone connected to a computer, run `adb logcat -d > camera-log.txt` right after the problem and paste the part around it, or attach the file.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the open and closed issues and did not find this one.
+          required: true

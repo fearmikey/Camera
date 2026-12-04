@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest a new feature or an improvement
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Camera runs entirely on the device: no network access, no Google Play Services and no proprietary libraries, and it ships on F-Droid. Requests that fit those limits have the best chance.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation or the photo you want to take, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should the app do?
+      description: How you picture it working. Screenshots from other camera apps are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives
+      description: Anything you do today instead, or other ways it could work.
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Useful when the feature depends on hardware (lenses, sensors, high-speed video).
+      placeholder: "Pixel 10 Pro XL, Android 16"
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to implement it?
+      description: If so, wait for a reply here before starting, so the approach is agreed first. See CONTRIBUTING.md.
+      options:
+        - "No, this is a request"
+        - "Yes, I can open a pull request"
+        - "I already have it working in a fork"
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the open and closed issues and did not find this request.
+          required: true

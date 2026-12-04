@@ -42,7 +42,7 @@ Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR
 
 ## Support
 
-Camera is free, has no ads and never will. If you enjoy it, you can support development at [buymeacoffee.com/ximw7nxi1j](https://buymeacoffee.com/ximw7nxi1j). Bug reports and feature requests are welcome in the [issue tracker](https://github.com/fearmikey/Camera/issues).
+Camera is free, has no ads and never will. If you enjoy it, you can support development at [buymeacoffee.com/ximw7nxi1j](https://buymeacoffee.com/ximw7nxi1j). Bug reports and feature requests are welcome in the [issue tracker](https://github.com/fearmikey/Camera/issues), and pull requests too: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

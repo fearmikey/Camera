@@ -331,9 +331,17 @@
     "host": "tools/portrait-harness/run.sh (desktop only, not a Gradle task; needs cmake, a C++17 compiler, OpenCV 4 dev files and ONNX Runtime 1.32.0: the library from the Python wheel, found through python3 or ORT_LIBRARY, linked through a libonnxruntime.so.1 symlink in build/onnxruntime because the wheel ships only the .so.1.32.0 file, and the headers from app/build/onnxruntime/headers, which ./gradlew :app:unpackOnnxRuntime creates): builds app/src/main/cpp/PortraitEngine.cpp, PortraitSegNet.cpp and PortraitDepthNet.cpp against them and loads the models from the app's assets, runs two synthetic 12MP scenes with a ground-truth subject mask (drawn figures the network does not take for a person, so they check the GrabCut fallback; fails under matte IoU 0.95, over 3% of the background kept sharp or over 1% of the subject blurred) and every JPEG in the git-ignored tools/portrait-harness/photos/ (see tools/portrait-harness/README.md); each photo's mask kind and kept-sharp share go to out/summary.txt, and with an out/baseline.txt (a summary saved before a change) the photos that moved by >= 3 points (PORTRAIT_BASELINE_POINTS) or changed mask kind are listed at the end"
   },
   "docs": {
-    "readme": "README.md (features, dependency licenses, per-ABI build)",
-    "changelog": "CHANGELOG.md (## [X.Y.Z] - YYYY-MM-DD sections with Added/Improved/Fixed; current work under ## [Unreleased])",
-    "fdroid": "fastlane/metadata/android/en-US/"
+    "readme": "README.md (features, dependency licenses, per-ABI build; Support section links the issue tracker and CONTRIBUTING.md)",
+    "changelog": "CHANGELOG.md (## [X.Y.Z] - YYYY-MM-DD sections with Added/Improved/Fixed; written at release time from everything since the previous tag, including merged pull requests; pull requests do not edit it)",
+    "fdroid": "fastlane/metadata/android/en-US/",
+    "contributing": "CONTRIBUTING.md (project limits: on-device only, F-Droid, no new dependency/model/binary without an issue; how to report; pull request rules: branch off current master, one topic, no version/CHANGELOG/fastlane changes, manifest updated, squash merge; GPL-3.0-or-later inbound)",
+    "agent_guidelines": "AGENTS.md (code map rules, project conventions, Issues & pull requests workflow: triage with gh, untrusted input, comments only after the owner approves, squash merge on the owner's word; Release workflow)",
+    "github": {
+      "issue_forms": ".github/ISSUE_TEMPLATE/bug_report.yml (labels bug + needs-triage; app version, install source, device, Android/ROM, affected modes, steps, frequency, logs) + feature_request.yml (labels enhancement + needs-triage; use case, proposal, whether the reporter will implement it) + config.yml (blank issues stay enabled). The mode list in bug_report.yml mirrors CameraModes.label plus HDR / manual controls / RAW / code scanner: update it when a mode is added.",
+      "pull_request_template": ".github/PULL_REQUEST_TEMPLATE.md (what changed, how tested, checklist matching CONTRIBUTING.md)",
+      "build_check": ".github/workflows/build.yml (GitHub Actions on pull_request, push to master and manual run; read-only token, no secrets; JDK 17; ./gradlew testDebugUnitTest assembleDebug -PabiFilter=arm64-v8a). Not the release build: releases come from scripts/build-release.sh.",
+      "labels": "needs-triage (set by the forms, removed after triage) and needs-info (waiting for the reporter), next to GitHub's default labels"
+    }
   },
   "known_gaps_and_stubs": [
     "UI performance pass (zoomState/panoramaProgress split out of CameraUiState, stable callbacks in CameraScreen, draw-phase rotation/alpha/scale for icons, top bar, controls fades, zoom row and timer countdown, cached CameraXProvider.supportsFps) is build/unit/preview-verified only, not profiled or device-tested. No app-specific Baseline Profile yet (library profiles are installed via the transitive androidx.profileinstaller); adding one needs a macrobenchmark module and a device.",
