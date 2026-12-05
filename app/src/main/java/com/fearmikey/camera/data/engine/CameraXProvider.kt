@@ -222,6 +222,12 @@ class CameraXProvider(
         val codes: Boolean,
         val portraitFaces: Boolean,
         val panorama: Boolean,
+        /**
+         * MAX on the back camera in Photo: ImageCapture may pick the sensor's high-resolution
+         * sizes (PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE), which the standard stream
+         * configurations leave out on many phones (they top out around 12MP).
+         */
+        val fullResolution: Boolean,
     )
 
     private fun specFor(
@@ -252,6 +258,9 @@ class CameraXProvider(
             codes = currentPrefs.scanQrCodes && currentMode == CameraMode.PHOTO,
             portraitFaces = currentMode == CameraMode.PORTRAIT,
             panorama = currentMode == CameraMode.PANORAMA,
+            fullResolution = currentMode == CameraMode.PHOTO &&
+                currentPrefs.resolution == ResolutionMode.MP_50 &&
+                selector != CameraSelector.DEFAULT_FRONT_CAMERA,
         )
     }
 
@@ -273,7 +282,9 @@ class CameraXProvider(
             DomainAspectRatio.RATIO_FULL -> AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
         }
 
-        // Aim for the sensor's full resolution (binning reduces it to ~12MP later).
+        // Aim for the sensor's full resolution (binning reduces it to ~12MP later). MAX also
+        // allows the high-resolution sizes, which are only listed outside the standard stream
+        // configurations on many sensors (otherwise MAX would save the same ~12MP).
         val captureResolutionSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(aspectStrategy)
             .setResolutionStrategy(
@@ -282,6 +293,11 @@ class CameraXProvider(
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                 )
             )
+            .apply {
+                if (spec.fullResolution) {
+                    setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+                }
+            }
             .build()
 
         val previewResolutionSelector = ResolutionSelector.Builder()
@@ -669,8 +685,10 @@ class CameraXProvider(
     }
 
     override fun applySettings(prefs: UserPreferences) {
-        // Resolution (12 MP vs MAX) is chosen per shot in capturePhoto: no rebind needed.
+        // Resolution (12 MP vs MAX) picks the capture path per shot in capturePhoto; it also
+        // rebinds when it changes BindingSpec.fullResolution (MAX's high-resolution sizes).
         val needsRebind = (prefs.aspectRatio != currentPrefs.aspectRatio) ||
+            (prefs.resolution != currentPrefs.resolution) ||
             (prefs.videoResolution != currentPrefs.videoResolution) ||
             (prefs.macroFocus != currentPrefs.macroFocus) ||
             (prefs.scanQrCodes != currentPrefs.scanQrCodes) ||
