@@ -43,6 +43,10 @@ import kotlin.math.roundToInt
 
 private val GuideYellow = Color(0xFFF6C344)
 
+/** Thin dark ring around the guide dots and the target circle, so they stay visible on bright scenes. */
+private val GuideOutline = Color.Black.copy(alpha = 0.6f)
+private val GuideOutlineWidth = 1.5.dp
+
 /** Within this many degrees the guide's horizon line snaps straight and turns yellow. */
 private const val HORIZON_TOLERANCE_DEG = 1f
 
@@ -54,6 +58,7 @@ private const val HORIZON_TOLERANCE_DEG = 1f
  * to pan. While sweeping, a white dot marks where the next frame
  * is taken: move it into the circle and pause briefly; the circle and dot turn yellow while
  * it's lined up. Before the sweep the circle holds a white dot and a hint pill explains it.
+ * The dots and the circle carry a thin dark outline so they stay visible over bright subjects.
  *
  * @param progress latest sweep progress (null right after the shutter, or idle).
  * @param capturing a sweep is running.
@@ -127,12 +132,20 @@ fun PanoramaViewfinderGuide(
                 }
             }
 
-            // Target circle.
+            // Target circle, edged inside and out by a thin dark outline for contrast.
+            val outline = GuideOutlineWidth.toPx()
+            val ringStroke = if (aligned) 3.dp.toPx() else 2.dp.toPx()
+            drawCircle(
+                color = GuideOutline,
+                radius = ringR,
+                center = c,
+                style = Stroke(width = ringStroke + 2 * outline)
+            )
             drawCircle(
                 color = if (aligned) GuideYellow else Color.White,
                 radius = ringR,
                 center = c,
-                style = Stroke(width = if (aligned) 3.dp.toPx() else 2.dp.toPx())
+                style = Stroke(width = ringStroke)
             )
 
             val dotR = 5.5.dp.toPx()
@@ -141,12 +154,16 @@ fun PanoramaViewfinderGuide(
                 (c.x + fractionX * size.width).coerceIn(margin, size.width - margin),
                 c.y + dotY * size.height
             )
+            fun drawDot(color: Color, center: Offset) {
+                drawCircle(GuideOutline, dotR + outline, center)
+                drawCircle(color, dotR, center)
+            }
             when {
-                !capturing -> drawCircle(Color.White, dotR, c)
-                direction != 0 -> drawCircle(if (aligned) GuideYellow else Color.White, dotR, dotAt(dotOffset))
+                !capturing -> drawDot(Color.White, c)
+                direction != 0 -> drawDot(if (aligned) GuideYellow else Color.White, dotAt(dotOffset))
                 else -> {
-                    drawCircle(Color.White, dotR, dotAt(-step - dx))
-                    drawCircle(Color.White, dotR, dotAt(step - dx))
+                    drawDot(Color.White, dotAt(-step - dx))
+                    drawDot(Color.White, dotAt(step - dx))
                 }
             }
         }
