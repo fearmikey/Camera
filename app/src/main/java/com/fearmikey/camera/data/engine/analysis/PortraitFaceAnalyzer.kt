@@ -79,7 +79,9 @@ class PortraitFaceFrame(
  * network, like a dog's) the depth thread also works out what the photo would keep sharp (the
  * subject found by distance), and the overlays use that instead of the people-only network. It fits only while the picture has not moved since its frame, so after
  * a movement the blur waits for the next depth run, which then starts as soon as the picture
- * is still.
+ * is still. With no face in view and no subject for the current frame (before the first
+ * depth run, after a movement or a turn of the phone) there is no overlay at all: the
+ * people-only network would find nobody and blur the whole frame.
  *
  * Faces: the framework face detector the capture pipeline uses, on every [FRAME_SKIP]th
  * analysis frame and on a second thread, so the viewfinder shows which people will be kept
@@ -373,7 +375,16 @@ class PortraitFaceAnalyzer(
         // depth run only returns one then); it fits while nothing has moved since its frame.
         // A stale one: no overlay until the next depth run.
         val subject = current?.subject?.takeIf { current.frameTimeNs > lastUnsteadyFrameNs }
-        if (current?.subject != null && subject == null) {
+        // No face and no subject by depth for this frame (none yet, a stale one, or the map is
+        // for the phone turned the other way): the people-only network would find nothing to
+        // keep sharp and blur the whole frame (issue #6). No overlay until a depth run for the
+        // still picture returns a subject, and ask for that run now.
+        val noSubject = subject == null && prepareDepth != null && synchronized(lock) { faces.isEmpty() }
+        if ((current?.subject != null && subject == null) || noSubject) {
+            // (A fresh map that simply found no subject waits for the usual rest instead.)
+            if (noSubject && (current == null || current.frameTimeNs <= lastUnsteadyFrameNs)) nextDepthAtMs = 0L
+            // The blur thread is up (its model loaded above), so depth may start.
+            firstOverlayDone = true
             small.recycle()
             overlay.recycle()
             synchronized(lock) {

@@ -119,15 +119,16 @@ fun PortraitFaceOverlay(
         }
     }
     val blurPaint = remember { android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG) }
-    // Out quickly (the overlay is in the wrong place by now); back in as a gentle ease once
-    // the picture has settled, so it does not pop in. The owner tried a faster fade (300 ms,
+    // Out quickly (the overlay is in the wrong place by now) but with a short soft tail, so a
+    // movement doesn't read as the focus jumping (issue #6); back in as a gentle ease once
+    // the picture has settled, so it does not pop in. The owner tried a faster fade-in (300 ms,
     // easing out only) and preferred this one.
     val blurAlpha by animateFloatAsState(
         targetValue = if (frame.blurVisible) 1f else 0f,
         animationSpec = if (frame.blurVisible) {
             tween(durationMillis = 400, easing = FastOutSlowInEasing)
         } else {
-            tween(durationMillis = 150)
+            tween(durationMillis = 250, easing = LinearOutSlowInEasing)
         },
         label = "portraitBlurAlpha"
     )
