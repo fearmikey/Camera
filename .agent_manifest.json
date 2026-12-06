@@ -1,7 +1,7 @@
 {
   "manifest_meta": {
     "purpose": "Code map for AI agents. Consult before editing; update in the same change whenever files, features, data flows, modes, preferences, assets, native code, or build config change (see AGENTS.md).",
-    "last_updated": "2026-12-05",
+    "last_updated": "2026-12-06",
     "app_version": "1.2.7 (versionCode 17; per-ABI builds use 17*10+n; release tag v1.2.7)"
   },
   "project": {
@@ -43,7 +43,7 @@
   },
   "core_entry_points": {
     "application": "app/src/main/java/com/fearmikey/camera/CameraApp.kt (empty Application subclass)",
-    "main_activity": "app/src/main/java/com/fearmikey/camera/MainActivity.kt (manual object graph: ImageProcessor, MediaSaver, DeviceLocationProvider, CameraXProvider, Camera2Provider, HybridCaptureEngine, repositories, CameraViewModel; requests CAMERA+RECORD_AUDIO; orientation listener; volume-key shutter; STILL_IMAGE_CAMERA (power double-press while unlocked) opens the normal camera; secure lock-screen camera (showWhenLocked, no image scan, CameraViewModel(secureSession = true) skips the initial MediaStore thumbnail so only this session's captures show; CameraScreen.openOutside routes the thumbnail and 'All settings' through KeyguardManager.requestDismissKeyguard and opens them only after unlocking) only for STILL_IMAGE_CAMERA_SECURE / IMAGE_CAPTURE_SECURE; finishes onStop when secure)",
+    "main_activity": "app/src/main/java/com/fearmikey/camera/MainActivity.kt (manual object graph: ImageProcessor, MediaSaver, DeviceLocationProvider, CameraXProvider, Camera2Provider, HybridCaptureEngine, repositories, CameraViewModel; requests CAMERA+RECORD_AUDIO; orientation listener; volume-key shutter; FLAG_KEEP_SCREEN_ON set in onResume and cleared in onPause so the screen timeout never locks the phone mid-recording; STILL_IMAGE_CAMERA (power double-press while unlocked) opens the normal camera; secure lock-screen camera (showWhenLocked, no image scan, CameraViewModel(secureSession = true) skips the initial MediaStore thumbnail so only this session's captures show; CameraScreen.openOutside routes the thumbnail and 'All settings' through KeyguardManager.requestDismissKeyguard and opens them only after unlocking) only for STILL_IMAGE_CAMERA_SECURE / IMAGE_CAPTURE_SECURE; finishes onStop when secure)",
     "settings_activity": "app/src/main/java/com/fearmikey/camera/SettingsActivity.kt (only functional settings, then the Support card (Buy Me a Coffee) above the About section (app info card + GitHub and license links), all links via AppLinks; toggles are the typed SettingToggle enum mapped in onToggle, dialogs the private SettingsDialog enum)",
     "android_manifest": "app/src/main/AndroidManifest.xml (CAMERA, RECORD_AUDIO, ACCESS_COARSE/FINE_LOCATION, FOREGROUND_SERVICE; no INTERNET; both activities portrait-locked; service BackgroundSaveService with foregroundServiceType shortService)",
     "build_files": [
