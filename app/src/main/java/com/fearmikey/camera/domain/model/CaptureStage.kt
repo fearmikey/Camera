@@ -11,7 +11,8 @@ enum class CapturePhase {
 }
 
 /**
- * @param remainingMs [CapturePhase.EXPOSING] only: estimated time until the last frame, from
- * the moment of this report (re-estimated as frames arrive).
+ * @param remainingMs [CapturePhase.EXPOSING]: estimated time until the last frame, from the
+ * moment of this report (re-estimated as frames arrive). [CapturePhase.METERING]: the planned
+ * burst time, shown (held) by the countdown until the burst starts; 0 = no countdown yet.
  */
 data class CaptureStage(val phase: CapturePhase, val remainingMs: Long = 0L)

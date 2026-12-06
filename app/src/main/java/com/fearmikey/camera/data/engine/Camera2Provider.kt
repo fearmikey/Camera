@@ -741,7 +741,14 @@ class Camera2Provider(
         var plannedFrameMs = 0L
         var firstFrameAtMs = 0L
         val reportStage = { stage: CaptureStage -> stageListener?.invoke(stage) }
-        reportStage(CaptureStage(CapturePhase.METERING))
+        // Night: the countdown appears at the shutter press with the planned burst time and holds
+        // while the camera meters (the plan's own estimate follows once the burst starts).
+        reportStage(
+            CaptureStage(
+                CapturePhase.METERING,
+                if (kind == StackKind.NIGHT) NightExposure.BURST_BUDGET_NS / 1_000_000 else 0L,
+            )
+        )
 
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3)
         val (texture, warmup) = createWarmupSurface(chars)
@@ -887,9 +894,12 @@ class Camera2Provider(
                                     "boost ${plan.boost} gain ${plan.digitalGain}..${plan.maxMergeGain}"
                             )
                         }
-                        // The stream can be slower than the exposure at this size.
+                        // The stream can be slower than the exposure at this size, and each frame is
+                        // aligned as it arrives (NightExposure.FRAME_PACE_NS): the countdown's first
+                        // estimate uses the slowest, so the measured pace rarely makes it longer.
                         plannedFrameMs = maxOf(
-                            plan?.frameDurationNs ?: meter.exposureNs ?: 0L, minFrameDurationNs(chars, size)
+                            plan?.frameDurationNs ?: meter.exposureNs ?: 0L, minFrameDurationNs(chars, size),
+                            NightExposure.FRAME_PACE_NS,
                         ) / 1_000_000
                         burstSession = session
                         val remaining = expected - received - dropped

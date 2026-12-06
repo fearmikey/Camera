@@ -642,6 +642,10 @@ fun CameraScreen(
                 availableProTools(uiState.capabilities, caps, uiState.slowMotionRates)
             }
             val activeProTool = selectedProTool?.let { if (it in proTools) it else proTools.firstOrNull() }
+            // Night capture countdown: one clock for the dial and the ring around the stop button,
+            // so they start and move together.
+            val nightCountdown = com.fearmikey.camera.ui.camera.rememberNightCountdown(uiState.captureStage)
+            val nightCountdownProgress = remember(nightCountdown) { { nightCountdown.progress } }
             if (uiState.isProMode) {
                 ProInfoStrip(
                     tools = proTools,
@@ -676,6 +680,7 @@ fun CameraScreen(
                 // Night: a stop square while frames are exposed, the progress ring once it merges.
                 showCaptureProgress = uiState.isProcessing && uiState.showsCaptureProgress && !uiState.canFinishCaptureEarly,
                 stopCapture = uiState.canFinishCaptureEarly,
+                stopProgress = nightCountdownProgress,
                 captureLocked = uiState.isSlowCapture,
                 supportsQuickTake = caps.supportsQuickTake,
                 supportsVideoSnapshot = caps.supportsVideoSnapshot,
@@ -766,7 +771,7 @@ fun CameraScreen(
                 zoomLabelScale = uiState.zoomLabelScale,
                 overrideContent = if (uiState.isHoldStillCapture) {
                     // Night capture: the countdown dial takes the zoom row's place.
-                    { com.fearmikey.camera.ui.camera.NightCaptureDial(uiState.captureStage) }
+                    { com.fearmikey.camera.ui.camera.NightCaptureDial(nightCountdown, uiState.captureStage) }
                 } else if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
                     {
                         ProToolControl(
@@ -1764,6 +1769,8 @@ fun CameraControls(
     showCaptureProgress: Boolean = false,
     /** A Night capture is exposing: the shutter is a stop button that finishes it early. */
     stopCapture: Boolean = false,
+    /** With [stopCapture]: the countdown's progress (0..1) for the ring around the stop button. */
+    stopProgress: (() -> Float)? = null,
     /** A slow capture holds the camera: modes, photo/video, settings, gallery and flip are locked. */
     captureLocked: Boolean = false,
     /** Holding the shutter records (QuickTake / hold-to-record); otherwise a hold is a tap. */
@@ -1874,6 +1881,7 @@ fun CameraControls(
                     isPanoramaCapturing = isPanoramaCapturing,
                     progress = captureProgress.takeIf { showCaptureProgress },
                     stopCapture = stopCapture,
+                    stopProgress = stopProgress,
                     onCapture = onCapture,
                     // Hold = QuickTake in Photo/Portrait, hold-to-record in Video; elsewhere a tap.
                     onLongPressStart = if (supportsQuickTake) onQuickTakeStart else null,
