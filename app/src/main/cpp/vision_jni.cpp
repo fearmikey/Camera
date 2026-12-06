@@ -14,6 +14,7 @@
 #include <opencv2/photo.hpp>
 #include <opencv2/objdetect.hpp>
 
+#include "NightMerge.hpp"
 #include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
 #include "PortraitSegNet.hpp"
@@ -538,10 +539,25 @@ struct NightStacker {
     cv::Mat refSmall;      // downscaled luma of the reference frame
     std::vector<Patch> patches;
     cv::Mat hann;          // window for phase correlation
-    cv::Mat accumulator;   // Night: CV_16UC3 running sum of 8-bit frames (fits up to 257 frames)
+    cv::Mat accumulator;   // unused: Night merges into `robust` below, Long exposure into linearSum
     cv::Mat linearSum;     // Long exposure: CV_32FC3 running sum in linear light
     cv::Mat peak;          // Long exposure: CV_8UC3 per-pixel maximum (light trails)
     cv::Ptr<cv::AlignMTB> mtb = cv::createAlignMTB(5, 4, true);
+
+    // Night (NightMerge.hpp): the first kReferenceCandidates frames wait here until the
+    // sharpest of them is picked as the reference; then they and every later frame are
+    // aligned to it, checked and merged with per-region weights into `robust`.
+    struct Pending {
+        cv::Mat rgb;
+        cv::Mat y;      // full-resolution luma (the reference's patches come from it)
+        cv::Mat small;  // 1/4-scale luma
+        double sharpness = 0.0;
+    };
+    std::vector<Pending> pending;
+    bool referenceSet = false;
+    double referenceSharpness = 0.0;
+    night::RobustSum robust;
+    int leftOut = 0;
 
     NightStacker(int w, int h, bool longExp) : width(w), height(h), longExposure(longExp) {}
 
@@ -674,6 +690,86 @@ struct NightStacker {
             }
         });
     }
+
+    // Whole-frame shift that aligns a frame (luma `y`, 1/4-scale `small`) to the reference:
+    // MTB on the 1/4-scale frame (accurate to ~4 px), refined to sub-pixel on the reference's
+    // patches. False when the shake is too large to trust.
+    bool alignShift(const cv::Mat& y, const cv::Mat& small, cv::Point2d& shift) const {
+        const cv::Point coarse = mtb->calculateShift(refSmall, small);
+        const double maxShift = 0.04 * small.cols;
+        if (std::abs(coarse.x) > maxShift || std::abs(coarse.y) > maxShift) {
+            LOGI("Night: rejecting frame with shift %d,%d", coarse.x, coarse.y);
+            return false;
+        }
+        shift = refineShift(y, cv::Point2d(coarse.x * kAlignScale, coarse.y * kAlignScale));
+        return true;
+    }
+
+    static cv::Mat shifted(const cv::Mat& img, const cv::Point2d& shift, int interpolation) {
+        if (std::abs(shift.x) <= 0.05 && std::abs(shift.y) <= 0.05) return img;
+        cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
+        cv::Mat out;
+        cv::warpAffine(img, out, m, img.size(), interpolation, cv::BORDER_REFLECT);
+        return out;
+    }
+
+    // Night: a frame after the reference. Left out when it is much blurrier than the reference
+    // (shake during its exposure) or mostly does not match it; otherwise merged with
+    // per-region weights, so regions that still differ after alignment don't ghost.
+    void mergeNightFrame(const cv::Mat& rgb, const cv::Mat& y, const cv::Mat& small, double frameSharpness) {
+        const double ratio = referenceSharpness > 0.0 ? frameSharpness / referenceSharpness : 1.0;
+        if (ratio < night::kMinSharpness) {
+            ++leftOut;
+            LOGI("Night: frame left out, sharpness %.2f of the reference's", ratio);
+            return;
+        }
+        cv::Point2d shift;
+        if (!alignShift(y, small, shift)) {
+            ++leftOut;
+            return;
+        }
+        const cv::Mat alignedSmall = shifted(small, shift * (1.0 / kAlignScale), cv::INTER_LINEAR);
+        const night::Match match = night::matchWeights(refSmall, alignedSmall);
+        if (match.meanWeight < night::kMinMeanWeight) {
+            ++leftOut;
+            LOGI("Night: frame left out, regions matching %.2f (noise %.2f)", match.meanWeight, match.noise);
+            return;
+        }
+        robust.add(shifted(rgb, shift, cv::INTER_CUBIC), match.weights);
+        LOGI("Night: frame merged, shift %.2f,%.2f, sharpness %.2f, regions matching %.2f (noise %.2f)",
+             shift.x, shift.y, ratio, match.meanWeight, match.noise);
+    }
+
+    // Night: picks the sharpest waiting frame as the reference and merges the waiting frames.
+    void flushPending() {
+        if (pending.empty()) return;
+        size_t best = 0;
+        for (size_t i = 1; i < pending.size(); ++i) {
+            if (pending[i].sharpness > pending[best].sharpness) best = i;
+        }
+        Pending& ref = pending[best];
+        setReference(ref.y, ref.small);
+        referenceSharpness = ref.sharpness;
+        referenceSet = true;
+        robust.add(ref.rgb, cv::Mat());
+        LOGI("Night: reference is frame %d of %d (sharpness %.1f)", static_cast<int>(best) + 1,
+             static_cast<int>(pending.size()), ref.sharpness);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            if (i != best) mergeNightFrame(pending[i].rgb, pending[i].y, pending[i].small, pending[i].sharpness);
+        }
+        pending.clear();
+    }
+
+    // Night: one frame from the burst.
+    void addNightFrame(cv::Mat&& rgb, const cv::Mat& y, const cv::Mat& small) {
+        const double frameSharpness = night::sharpness(small);
+        if (!referenceSet) {
+            pending.push_back({std::move(rgb), y.clone(), small.clone(), frameSharpness});
+            if (static_cast<int>(pending.size()) >= night::kReferenceCandidates) flushPending();
+            return;
+        }
+        mergeNightFrame(rgb, y, small, frameSharpness);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -740,6 +836,12 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightA
         cv::resize(yMat, small, cv::Size(s->width / NightStacker::kAlignScale, s->height / NightStacker::kAlignScale),
                    0, 0, cv::INTER_AREA);
 
+        if (!s->longExposure) {
+            // Counted as received; NightStacker logs which frames the merge leaves out.
+            s->addNightFrame(std::move(rgb), yMat, small);
+            s->frames++;
+            return JNI_TRUE;
+        }
         if (s->frames == 0) {
             s->setReference(yMat, small);
             s->accumulate(rgb);
@@ -792,7 +894,12 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightF
         if (s->longExposure) {
             longExposureMerge(s->linearSum, s->peak, s->frames, static_cast<double>(minGain), rgb);
         } else {
-            nightToneMap(s->accumulator, s->frames, static_cast<double>(minGain), static_cast<double>(maxGain), rgb);
+            s->flushPending();  // a burst shorter than the reference candidates (finished early)
+            if (s->robust.empty()) return JNI_FALSE;
+            const int merged = s->robust.frames();
+            LOGI("Night: %d of %d frames merged (%d left out)", merged, s->frames, s->leftOut);
+            cv::Mat sum = s->robust.frameSum();
+            nightToneMap(sum, merged, static_cast<double>(minGain), static_cast<double>(maxGain), rgb);
         }
         s->accumulator.release();
         rotateInPlace(rgb, rotationDegrees);
