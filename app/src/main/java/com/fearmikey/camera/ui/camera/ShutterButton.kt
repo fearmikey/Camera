@@ -116,6 +116,11 @@ fun ShutterButton(
     modifier: Modifier = Modifier,
     progress: Float? = null,
     stopCapture: Boolean = false,
+    /**
+     * With [stopCapture]: how far the capture is (0..1), drawn as an arc filling the ring. A
+     * lambda read while drawing, so a per-frame countdown redraws only the ring.
+     */
+    stopProgress: (() -> Float)? = null,
     onLongPressStart: (() -> Unit)? = null,
     onLongPressEnd: () -> Unit = {},
 ) {
@@ -269,6 +274,21 @@ fun ShutterButton(
                         size = Size(ringRadius * 2f, ringRadius * 2f),
                         style = Stroke(ringPx, cap = StrokeCap.Round)
                     )
+                } else if (stopCapture && stopProgress != null) {
+                    // Night capture: the ring fills as the countdown runs (same clock as the dial).
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.35f * ringAlpha),
+                        radius = ringRadius, style = Stroke(ringPx)
+                    )
+                    drawArc(
+                        color = Color.White.copy(alpha = ringAlpha),
+                        startAngle = -90f,
+                        sweepAngle = stopProgress().coerceIn(0f, 1f) * 360f,
+                        useCenter = false,
+                        topLeft = Offset(center.x - ringRadius, center.y - ringRadius),
+                        size = Size(ringRadius * 2f, ringRadius * 2f),
+                        style = Stroke(ringPx, cap = StrokeCap.Round)
+                    )
                 } else {
                     drawCircle(
                         color = ringColor.copy(alpha = ringAlpha),
@@ -367,7 +387,7 @@ private fun ShutterButtonPreview() {
         ShutterButton(ShutterStyle.VIDEO, isRecording = true, isPanoramaCapturing = false, onCapture = {})
         ShutterButton(ShutterStyle.PHOTO, isRecording = false, isPanoramaCapturing = false, onCapture = {}, progress = 0.6f)
         ShutterButton(ShutterStyle.SLOW_MOTION, isRecording = false, isPanoramaCapturing = false, onCapture = {})
-        ShutterButton(ShutterStyle.PHOTO, isRecording = false, isPanoramaCapturing = false, onCapture = {}, stopCapture = true)
+        ShutterButton(ShutterStyle.PHOTO, isRecording = false, isPanoramaCapturing = false, onCapture = {}, stopCapture = true, stopProgress = { 0.4f })
     }
 }
 
