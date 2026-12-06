@@ -7,6 +7,7 @@ project("panorama_engine")
 find_package(OpenCV REQUIRED CONFIG)
 
 add_library(panorama_engine SHARED
+        NightMerge.cpp
         PanoramaEngine.cpp
         PortraitDepthNet.cpp
         PortraitEngine.cpp
