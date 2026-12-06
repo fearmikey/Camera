@@ -54,7 +54,7 @@ overstates the movement a little, because the app's own overlay and face bracket
 
 ## Test photos
 
-Turn on **Settings > Keep original portraits**, take Portrait photos, and copy the
+Leave **Settings > Keep original portraits** on (the default), take Portrait photos, and copy the
 `PORTRAIT_ORIGINAL_*.jpg` files from `DCIM/Camera` into `photos/` as files (messengers
 recompress photos and strip their metadata).
 

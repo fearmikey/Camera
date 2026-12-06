@@ -31,8 +31,8 @@ data class UserPreferences(
     val lowLightSuggestion: Boolean = true,
     /** Portrait mode's simulated aperture (f-number, see [PortraitAperture]). */
     val portraitAperture: Float = PortraitAperture.DEFAULT,
-    /** Portrait mode also saves the unprocessed photo. */
-    val portraitKeepOriginal: Boolean = false,
+    /** Portrait mode also saves the unprocessed photo (on by default). */
+    val portraitKeepOriginal: Boolean = true,
     /** Slow-motion capture rate (fps); the closest rate the camera offers is used (see [SlowMotion]). */
     val slowMotionFps: Int = SlowMotion.DEFAULT_FPS,
 ) {

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.8] - 2026-12-05
+
+### Improved
+- Photo: MAX on the rear camera can now use the sensor's high-resolution sizes (for example 50 MP) that many phones list only outside the standard stream sizes. 12MP is unchanged.
+- Portrait keeps the unblurred original by default. If you never changed Settings > Keep original portraits, it is now on; a setting you turned off stays off.
+- Panorama's guide dots and target circle have a thin dark outline, so they stay visible over bright or white subjects.
+
+### Fixed
+- The screen no longer times out while the viewfinder is showing, which used to lock the phone and stop a video recording.
+- Portrait's live blur preview no longer blurs the whole frame, subject included, for a few seconds when no face is in view. It now waits until the subject is found, and fades out more softly when the phone moves.
+
 ## [1.2.7] - 2026-12-04
 
 ### Added

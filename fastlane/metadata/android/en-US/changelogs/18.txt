@@ -1,0 +1,5 @@
+• Photo: MAX uses the sensor's full high-resolution sizes (e.g. 50 MP)
+• Screen stays on in the viewfinder, so recordings no longer stop on timeout
+• Portrait: no whole-frame blur in the live preview without a face
+• Portrait keeps the unblurred original by default
+• Panorama guide dots outlined for contrast
