@@ -47,6 +47,15 @@ object NativeVisionBridge {
     // the photo's (518 px) and the viewfinder's (266 px) session. Without it the blur is uniform.
     external fun nativeLoadPortraitDepthModel(model: ByteBuffer): Boolean
 
+    // Zoom Enhance's upscaler (ZoomEnhanceNet.cpp, ONNX Runtime): [model] is the ONNX file's
+    // content in a direct buffer. Loaded once, by the first enhanced photo.
+    external fun nativeLoadZoomEnhanceModel(model: ByteBuffer): Boolean
+
+    // Zoom Enhance: [src] resized to inputWidth x inputHeight, upscaled 4x by the network
+    // (denoise 0 = weak-denoise weights .. 1 = strong) and resized into [out]. False when no
+    // model is loaded or a step fails ([out] may then be half written).
+    external fun nativeZoomEnhance(src: Bitmap, inputWidth: Int, inputHeight: Int, denoise: Float, out: Bitmap): Boolean
+
     // Portrait's live viewfinder blur: fills [overlay] (same size as the small upright [frame])
     // with the blurred background, alpha = background share (feathered), premultiplied, to be
     // drawn over the camera preview. With [farness] (the farness part of

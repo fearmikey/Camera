@@ -13,9 +13,11 @@ add_library(panorama_engine SHARED
         PortraitEngine.cpp
         PortraitSegNet.cpp
         panorama_jni.cpp
-        vision_jni.cpp)
+        vision_jni.cpp
+        ZoomEnhanceNet.cpp)
 
-# ONNX Runtime (MIT) runs Portrait's depth network. Its Maven Central AAR has no prefab module:
+# ONNX Runtime (MIT) runs Portrait's depth network and Zoom Enhance's upscaler. Its Maven
+# Central AAR has no prefab module:
 # app/build.gradle.kts (unpackOnnxRuntime) unpacks the library and headers into app/build, which
 # runs before this is configured. The headers are added to our target directly (not as the
 # imported target's interface), so configuring before the first unpack (an IDE sync) still works.

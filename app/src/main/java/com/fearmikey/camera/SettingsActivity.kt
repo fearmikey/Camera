@@ -45,6 +45,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.UserPreferencesRepository
 import com.fearmikey.camera.domain.model.GridMode
 import com.fearmikey.camera.domain.model.ImageSaveMode
@@ -53,6 +54,9 @@ import com.fearmikey.camera.domain.model.UserPreferences
 import com.fearmikey.camera.domain.model.VideoFrameRate
 import com.fearmikey.camera.domain.model.VideoResolution
 import com.fearmikey.camera.domain.model.VolumeKeyAction
+import com.fearmikey.camera.domain.model.ZoomEnhance
+import com.fearmikey.camera.domain.model.ZoomEnhanceDenoise
+import com.fearmikey.camera.domain.model.ZoomEnhanceDetail
 import kotlinx.coroutines.launch
 
 import com.fearmikey.camera.ui.theme.CameraAppTheme
@@ -70,12 +74,13 @@ object AppLinks {
 /** On/off settings in [SettingsList]; [SettingsActions.onToggle] maps each to its repository update. */
 enum class SettingToggle {
     LOCATION, LEVELER, CAMERA_SOUNDS, MIRROR_SELFIES, TIMER_LIGHT, PALM_TIMER, SCAN_CODES,
-    DOUBLE_TAP, LOW_LIGHT, HDR, PORTRAIT_ORIGINAL, STABILIZATION, AUDIO,
+    DOUBLE_TAP, LOW_LIGHT, HDR, PORTRAIT_ORIGINAL, STABILIZATION, AUDIO, ZOOM_ENHANCE,
 }
 
 /** Dialogs in [SettingsList]: choice dialogs plus the About section's license dialogs. */
 private enum class SettingsDialog {
-    GRID, VOLUME, PHOTO_RESOLUTION, FILE_FORMAT, VIDEO_RESOLUTION, FRAME_RATE, LICENSE, OPEN_SOURCE_LICENSES,
+    GRID, VOLUME, PHOTO_RESOLUTION, FILE_FORMAT, VIDEO_RESOLUTION, FRAME_RATE, ZOOM_DETAIL, ZOOM_DENOISE,
+    LICENSE, OPEN_SOURCE_LICENSES,
 }
 
 /** Runtime dependencies shown in the "Open-source licenses" dialog (keep in sync with README.md). */
@@ -94,6 +99,8 @@ data class SettingsActions(
     val onSaveMode: (ImageSaveMode) -> Unit = {},
     val onVideoResolution: (VideoResolution) -> Unit = {},
     val onVideoFrameRate: (VideoFrameRate) -> Unit = {},
+    val onZoomEnhanceDetail: (ZoomEnhanceDetail) -> Unit = {},
+    val onZoomEnhanceDenoise: (ZoomEnhanceDenoise) -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
 )
 
@@ -126,6 +133,7 @@ class SettingsActivity : ComponentActivity() {
                                 SettingToggle.PORTRAIT_ORIGINAL -> repository.updatePortraitKeepOriginal(value)
                                 SettingToggle.STABILIZATION -> repository.updateVideoStabilization(value)
                                 SettingToggle.AUDIO -> repository.updateRecordAudio(value)
+                                SettingToggle.ZOOM_ENHANCE -> repository.updateZoomEnhance(value)
                             }
                         }
                     },
@@ -135,6 +143,8 @@ class SettingsActivity : ComponentActivity() {
                     onSaveMode = { scope.launch { repository.updateSaveMode(it) } },
                     onVideoResolution = { scope.launch { repository.updateVideoResolution(it) } },
                     onVideoFrameRate = { scope.launch { repository.updateVideoFrameRate(it) } },
+                    onZoomEnhanceDetail = { scope.launch { repository.updateZoomEnhanceDetail(it) } },
+                    onZoomEnhanceDenoise = { scope.launch { repository.updateZoomEnhanceDenoise(it) } },
                     onOpenUrl = ::openUrl,
                 )
             }
@@ -194,6 +204,9 @@ fun SettingsList(
         }.getOrDefault("Unknown")
     }
 
+    // Zoom Enhance's Auto detail level on this phone (memory, cores, media performance class).
+    val autoDetail = remember { ZoomEnhance.autoDetail(ZoomEnhancer.deviceSpecs(context)) }
+
     val close = { dialog = null }
     when (dialog) {
         SettingsDialog.GRID -> ChoiceDialog("Grid", GridMode.entries, prefs.gridMode, { it.label }, { actions.onGridMode(it); close() }, close)
@@ -202,6 +215,8 @@ fun SettingsList(
         SettingsDialog.FILE_FORMAT -> ChoiceDialog("File format", ImageSaveMode.entries, prefs.saveMode, { it.label }, { actions.onSaveMode(it); close() }, close)
         SettingsDialog.VIDEO_RESOLUTION -> ChoiceDialog("Video resolution", VideoResolution.entries, prefs.videoResolution, { it.value }, { actions.onVideoResolution(it); close() }, close)
         SettingsDialog.FRAME_RATE -> ChoiceDialog("Frame rate", VideoFrameRate.entries, prefs.videoFrameRate, { it.label }, { actions.onVideoFrameRate(it); close() }, close)
+        SettingsDialog.ZOOM_DETAIL -> ChoiceDialog("Zoom Enhance detail", ZoomEnhanceDetail.entries, prefs.zoomEnhanceDetail, { zoomDetailDescription(it, autoDetail) }, { actions.onZoomEnhanceDetail(it); close() }, close)
+        SettingsDialog.ZOOM_DENOISE -> ChoiceDialog("Zoom Enhance noise reduction", ZoomEnhanceDenoise.entries, prefs.zoomEnhanceDenoise, ::zoomDenoiseDescription, { actions.onZoomEnhanceDenoise(it); close() }, close)
         SettingsDialog.LICENSE -> LicenseDialog(onViewFull = { actions.onOpenUrl(AppLinks.LICENSE); close() }, onDismiss = close)
         SettingsDialog.OPEN_SOURCE_LICENSES -> OpenSourceLicensesDialog(onViewApache = { actions.onOpenUrl(AppLinks.APACHE_LICENSE); close() }, onDismiss = close)
         null -> Unit
@@ -251,6 +266,9 @@ fun SettingsList(
                 SettingsItem(Icons.Outlined.Photo, "File format", "${prefs.saveMode.label} · rear camera, Photo mode", onClick = { dialog = SettingsDialog.FILE_FORMAT })
                 SettingsItem(Icons.Outlined.NightsStay, "Low-light suggestions", "Offer Night mode when the scene is dark", prefs.lowLightSuggestion, onCheckedChange = { toggle(SettingToggle.LOW_LIGHT, it) })
                 SettingsItem(Icons.Outlined.Portrait, "Keep original portraits", "Also save Portrait photos without the background blur", prefs.portraitKeepOriginal, onCheckedChange = { toggle(SettingToggle.PORTRAIT_ORIGINAL, it) })
+                SettingsItem(Icons.Outlined.AutoAwesome, "Zoom Enhance", "Also save an AI-upscaled copy of photos zoomed in far past a lens, where the camera only stretches a small crop of the sensor (e.g. 4x and up on the main camera). Made on the phone in the background; takes several seconds. 12 MP photos, rear camera.", prefs.zoomEnhance, onCheckedChange = { toggle(SettingToggle.ZOOM_ENHANCE, it) })
+                SettingsItem(Icons.Outlined.Tune, "Zoom Enhance detail", zoomDetailDescription(prefs.zoomEnhanceDetail, autoDetail), enabled = prefs.zoomEnhance, onClick = { dialog = SettingsDialog.ZOOM_DETAIL })
+                SettingsItem(Icons.Outlined.Grain, "Zoom Enhance noise reduction", zoomDenoiseDescription(prefs.zoomEnhanceDenoise), enabled = prefs.zoomEnhance, onClick = { dialog = SettingsDialog.ZOOM_DENOISE })
             }
         }
         item {
@@ -279,6 +297,21 @@ fun SettingsList(
             }
         }
     }
+}
+
+/** A Zoom Enhance detail level for its setting row and dialog; Auto names the level it picks here. */
+private fun zoomDetailDescription(detail: ZoomEnhanceDetail, autoDetail: ZoomEnhanceDetail): String = when (detail) {
+    ZoomEnhanceDetail.AUTO -> "Auto (${autoDetail.label} on this phone)"
+    ZoomEnhanceDetail.FAST -> "Fast"
+    ZoomEnhanceDetail.BALANCED -> "Balanced"
+    ZoomEnhanceDetail.MAX -> "Max detail (slowest)"
+}
+
+private fun zoomDenoiseDescription(denoise: ZoomEnhanceDenoise): String = when (denoise) {
+    ZoomEnhanceDenoise.AUTO -> "Auto (more in low light)"
+    ZoomEnhanceDenoise.LOW -> "Low (keeps grain and fine texture)"
+    ZoomEnhanceDenoise.MEDIUM -> "Medium"
+    ZoomEnhanceDenoise.HIGH -> "High (smoothest)"
 }
 
 /** A titled section: header text above a rounded card holding the rows. */

@@ -44,6 +44,9 @@ class UserPreferencesRepository(private val context: Context) {
         val PORTRAIT_APERTURE = floatPreferencesKey("portrait_aperture")
         val PORTRAIT_KEEP_ORIGINAL = booleanPreferencesKey("portrait_keep_original")
         val SLOW_MOTION_FPS = intPreferencesKey("slow_motion_fps")
+        val ZOOM_ENHANCE = booleanPreferencesKey("zoom_enhance")
+        val ZOOM_ENHANCE_DETAIL = stringPreferencesKey("zoom_enhance_detail")
+        val ZOOM_ENHANCE_DENOISE = stringPreferencesKey("zoom_enhance_denoise")
     }
 
     private inline fun <reified T : Enum<T>> enumOr(value: String?, default: T): T =
@@ -100,6 +103,9 @@ class UserPreferencesRepository(private val context: Context) {
                 ),
                 portraitKeepOriginal = preferences[PreferencesKeys.PORTRAIT_KEEP_ORIGINAL] ?: true,
                 slowMotionFps = preferences[PreferencesKeys.SLOW_MOTION_FPS] ?: SlowMotion.DEFAULT_FPS,
+                zoomEnhance = preferences[PreferencesKeys.ZOOM_ENHANCE] ?: false,
+                zoomEnhanceDetail = enumOr(preferences[PreferencesKeys.ZOOM_ENHANCE_DETAIL], ZoomEnhanceDetail.AUTO),
+                zoomEnhanceDenoise = enumOr(preferences[PreferencesKeys.ZOOM_ENHANCE_DENOISE], ZoomEnhanceDenoise.AUTO),
             )
         }
 
@@ -203,6 +209,9 @@ class UserPreferencesRepository(private val context: Context) {
         put(PreferencesKeys.PORTRAIT_APERTURE, PortraitAperture.nearest(fNumber))
     suspend fun updatePortraitKeepOriginal(enabled: Boolean) = put(PreferencesKeys.PORTRAIT_KEEP_ORIGINAL, enabled)
     suspend fun updateSlowMotionFps(fps: Int) = put(PreferencesKeys.SLOW_MOTION_FPS, fps)
+    suspend fun updateZoomEnhance(enabled: Boolean) = put(PreferencesKeys.ZOOM_ENHANCE, enabled)
+    suspend fun updateZoomEnhanceDetail(detail: ZoomEnhanceDetail) = put(PreferencesKeys.ZOOM_ENHANCE_DETAIL, detail.name)
+    suspend fun updateZoomEnhanceDenoise(denoise: ZoomEnhanceDenoise) = put(PreferencesKeys.ZOOM_ENHANCE_DENOISE, denoise.name)
 
     suspend fun updateVideoStabilization(enabled: Boolean) {
         context.dataStore.edit { preferences ->

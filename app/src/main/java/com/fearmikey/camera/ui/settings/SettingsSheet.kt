@@ -48,6 +48,7 @@ fun SettingsSheet(
     onTimerChange: (TimerMode) -> Unit,
     onLightModeChange: (LightMode) -> Unit,
     onMacroFocusChange: (MacroMode) -> Unit,
+    onZoomEnhanceToggle: (Boolean) -> Unit,
     onResolutionChange: (ResolutionMode) -> Unit,
     onSaveModeChange: (ImageSaveMode) -> Unit,
     onVideoResolutionChange: (VideoResolution) -> Unit,
@@ -75,7 +76,7 @@ fun SettingsSheet(
     ) {
         SettingsSheetContent(
             userPreferences, modeCaps,
-            onAspectRatioChange, onTimerChange, onLightModeChange, onMacroFocusChange,
+            onAspectRatioChange, onTimerChange, onLightModeChange, onMacroFocusChange, onZoomEnhanceToggle,
             onResolutionChange, onSaveModeChange, onVideoResolutionChange, onVideoStabilizationToggle,
             onVideoFrameRateChange, onHdrToggle, onRecordAudioToggle,
             onGridModeChange, onLevelerToggle, onLocationTaggingToggle,
@@ -93,6 +94,7 @@ fun SettingsSheetContent(
     onTimerChange: (TimerMode) -> Unit,
     onLightModeChange: (LightMode) -> Unit,
     onMacroFocusChange: (MacroMode) -> Unit,
+    onZoomEnhanceToggle: (Boolean) -> Unit,
     onResolutionChange: (ResolutionMode) -> Unit,
     onSaveModeChange: (ImageSaveMode) -> Unit,
     onVideoResolutionChange: (VideoResolution) -> Unit,
@@ -200,6 +202,7 @@ fun SettingsSheetContent(
                 onTimerChange = onTimerChange,
                 onLightModeChange = onLightModeChange,
                 onMacroFocusChange = onMacroFocusChange,
+                onZoomEnhanceToggle = onZoomEnhanceToggle,
             )
         }
         }
@@ -248,6 +251,7 @@ fun PhotoSettings(
     onTimerChange: (TimerMode) -> Unit,
     onLightModeChange: (LightMode) -> Unit,
     onMacroFocusChange: (MacroMode) -> Unit,
+    onZoomEnhanceToggle: (Boolean) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(RowGap)) {
         val lightMode = modeCaps.effectiveLightMode
@@ -322,6 +326,22 @@ fun PhotoSettings(
                 }
             }
         )
+        if (modeCaps.showsZoomEnhance) {
+            ToggleIconRow(
+                label = "Zoom Enhance",
+                checked = userPreferences.zoomEnhance,
+                offIcon = Icons.Default.Block,
+                onIcon = Icons.Default.AutoAwesome,
+                caption = when {
+                    !userPreferences.zoomEnhance -> null
+                    userPreferences.resolution != ResolutionMode.MP_12 -> "Only for 12 MP photos"
+                    userPreferences.saveMode == ImageSaveMode.RAW_JPEG -> "Not used with RAW + JPEG"
+                    !modeCaps.zoomEnhanceApplies -> "Not used with HDR"
+                    else -> "Adds an AI-enhanced copy of far zoom shots"
+                },
+                onCheckedChange = onZoomEnhanceToggle,
+            )
+        }
     }
 }
 
@@ -598,7 +618,7 @@ private fun PhotoSettingsSheetPreview() {
             val prefs = UserPreferences(timer = TimerMode.SEC_3, lightMode = LightMode.AUTO_NIGHT_SIGHT)
             SettingsSheetContent(
                 prefs, ModeCapabilities.forMode(CameraMode.PHOTO, isFrontCamera = false, prefs),
-                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
             )
         }
     }
@@ -628,7 +648,7 @@ private fun SlowMotionSettingsSheetPreview() {
             val prefs = UserPreferences()
             SettingsSheetContent(
                 prefs, ModeCapabilities.forMode(CameraMode.SLOW_MO, isFrontCamera = false, prefs),
-                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
             )
         }
     }
@@ -642,7 +662,7 @@ private fun VideoSettingsSheetPreview() {
             val prefs = UserPreferences()
             SettingsSheetContent(
                 prefs, ModeCapabilities.forMode(CameraMode.VIDEO, isFrontCamera = false, prefs),
-                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+                {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
             )
         }
     }
