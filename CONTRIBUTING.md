@@ -7,7 +7,7 @@ Bug reports, feature requests and pull requests are welcome.
 Camera ships on F-Droid and runs entirely on the device. That sets a few limits:
 
 - No network access, no Google Play Services, no analytics, no proprietary libraries.
-- No new dependency, ML model, runtime or other binary file without agreeing it in an issue first. The two Portrait models are the only binary data files in the repository.
+- No new dependency, ML model, runtime or other binary file without agreeing it in an issue first. The two Portrait models and the Zoom Enhance model are the only binary data files in the repository.
 - Release builds are reproducible: nothing that depends on the build machine, its paths or the time may go into the build.
 
 ## Reporting a bug or requesting a feature

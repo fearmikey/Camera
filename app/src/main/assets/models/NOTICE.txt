@@ -1,5 +1,6 @@
-Models used by Portrait mode, run on the device: the person segmentation with OpenCV's DNN
-module, the depth estimation with ONNX Runtime (license below).
+Models used by Portrait mode and Zoom Enhance, run on the device: Portrait's person
+segmentation with OpenCV's DNN module, its depth estimation and Zoom Enhance's upscaler with
+ONNX Runtime (license below).
 
 human_segmentation_pphumanseg_2023mar.onnx
   PP-HumanSeg person segmentation, from the OpenCV Zoo
@@ -18,6 +19,46 @@ depth_anything_v2_small.onnx (photos at 518 x 518, the viewfinder's live blur at
   at revision 4472b7362082ad9968fee890ca0f1e5aca36b93d.
   SHA-256: afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+realesr_general_x4v3_dni.onnx (Zoom Enhance; run with ONNX Runtime)
+  Real-ESRGAN general x4v3 upscaler (SRVGGNetCompact) by Xintao Wang et al.
+  (https://github.com/xinntao/Real-ESRGAN): both official checkpoints of release v0.2.5.0,
+  realesr-general-x4v3.pth (SHA-256 8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292)
+  and realesr-general-wdn-x4v3.pth (SHA-256 1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca),
+  converted to one ONNX graph that blends the two weight sets by a denoise strength
+  (tools/zoom-enhance/export_dni.py; weights unchanged, float32).
+  SHA-256: eaa26c7dc77a8ad18148cae4f1ca93d70cffbab86515dc602f54fe8950b4ce95
+  License: BSD 3-Clause License (below).
+
+  BSD 3-Clause License
+
+  Copyright (c) 2021, Xintao Wang
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+
+  3. Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+  AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+  FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+  CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+  OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ONNX Runtime 1.32.0 (com.microsoft.onnxruntime:onnxruntime-android, Maven Central;
 https://github.com/microsoft/onnxruntime), whose native library libonnxruntime.so is part of

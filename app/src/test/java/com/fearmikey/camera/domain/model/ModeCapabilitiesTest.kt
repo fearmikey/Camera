@@ -172,4 +172,20 @@ class ModeCapabilitiesTest {
         assertFalse(c.offersAdjustments)
         assertFalse(c.supportsQuickTake)
     }
+
+    @Test
+    fun zoomEnhanceOnlyAppliesToTheRear12MpPhoto() {
+        assertTrue(caps(CameraMode.PHOTO).showsZoomEnhance)
+        assertTrue(caps(CameraMode.PHOTO).zoomEnhanceApplies)
+        assertFalse(caps(CameraMode.PHOTO, front = true).showsZoomEnhance)
+        assertFalse(caps(CameraMode.PHOTO, front = true).zoomEnhanceApplies)
+        assertFalse(caps(CameraMode.PORTRAIT).showsZoomEnhance)
+        val full = caps(CameraMode.PHOTO, UserPreferences(resolution = ResolutionMode.MP_50))
+        assertTrue(full.showsZoomEnhance)
+        assertFalse(full.zoomEnhanceApplies)
+        assertFalse(caps(CameraMode.PHOTO, UserPreferences(saveMode = ImageSaveMode.RAW_JPEG)).zoomEnhanceApplies)
+        assertFalse(caps(CameraMode.PHOTO, UserPreferences(hdrPhoto = true, lightMode = LightMode.NONE)).zoomEnhanceApplies)
+        // Auto Night only takes over in the dark; the switch doesn't flicker with the light.
+        assertTrue(caps(CameraMode.PHOTO, UserPreferences(lightMode = LightMode.AUTO_NIGHT_SIGHT), dark = true).zoomEnhanceApplies)
+    }
 }

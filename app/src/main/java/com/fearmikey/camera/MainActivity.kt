@@ -819,6 +819,7 @@ fun CameraScreen(
                     onTimerChange = { viewModel.updateTimer(it) },
                     onLightModeChange = { viewModel.updateLightMode(it) },
                     onMacroFocusChange = { viewModel.updateMacroFocus(it) },
+                    onZoomEnhanceToggle = { viewModel.updateZoomEnhance(it) },
                     onResolutionChange = { viewModel.updateResolution(it) },
                     onSaveModeChange = { viewModel.updateSaveMode(it) },
                     onVideoResolutionChange = { viewModel.updateVideoResolution(it) },

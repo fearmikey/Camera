@@ -18,6 +18,7 @@
 #include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
 #include "PortraitSegNet.hpp"
+#include "ZoomEnhanceNet.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1188,6 +1189,46 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameM
 // Returns 0 on failure, else bit flags: 1 = done, 2 = the network made the subject mask, 8 =
 // no face: the subject is what is at the distance in focus (2 | 8: the network's mask merged
 // with it; neither: GrabCut), 4 = the blur is graded by depth (else uniform).
+// ===========================================================================
+// Zoom Enhance (ZoomEnhanceNet.cpp, ONNX Runtime)
+// ===========================================================================
+
+// The model arrives as a direct ByteBuffer; ONNX Runtime copies what it keeps.
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadZoomEnhanceModel(
+        JNIEnv* env, jobject, jobject model) {
+    const void* bytes = model ? env->GetDirectBufferAddress(model) : nullptr;
+    const jlong size = bytes ? env->GetDirectBufferCapacity(model) : 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = size > 0 && zoom::loadEnhanceModel(static_cast<const char*>(bytes), static_cast<size_t>(size));
+    if (ok) {
+        LOGI("Zoom Enhance: model loaded in %.0f ms", millisSince(t0));
+    } else {
+        LOGE("Zoom Enhance: model failed to load (%lld bytes)", static_cast<long long>(size));
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// Upscales [src] into [out] (both ARGB_8888, normally the same size) through an
+// inputWidth x inputHeight network input; see zoom::enhance.
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomEnhance(
+        JNIEnv* env, jobject, jobject src, jint inputWidth, jint inputHeight, jfloat denoise, jobject out) {
+    LockedBitmap source(env, src);
+    LockedBitmap target(env, out);
+    if (!source.ok() || !target.ok()) return JNI_FALSE;
+    zoom::Stats stats;
+    const bool ok = zoom::enhance(source.mat(), cv::Size(inputWidth, inputHeight), denoise, target.mat(), &stats);
+    if (ok) {
+        LOGI("Zoom Enhance: %dx%d -> %dx%d (input %dx%d, denoise %.2f): %d tiles, network %.0f ms, total %.0f ms",
+             source.mat().cols, source.mat().rows, target.mat().cols, target.mat().rows, inputWidth, inputHeight,
+             denoise, stats.tiles, stats.networkMs, stats.totalMs);
+    } else {
+        LOGE("Zoom Enhance failed (model loaded: %d)", zoom::enhanceModelLoaded() ? 1 : 0);
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitBokeh(
         JNIEnv* env, jobject, jobject bitmap, jfloatArray faceBoxes, jfloat strength, jfloat focusX, jfloat focusY) {

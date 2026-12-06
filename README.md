@@ -10,6 +10,7 @@ A free and open-source Android camera app with computational photography that ru
 - **Long exposure**: handheld, ~2 s of back-to-back base-ISO frames (16–32) aligned and averaged in linear light for silky water, with bright light trails recovered from clipped highlights.
 - **Time lapse**: speeds up 15x (one frame every half second, played at 30 fps).
 - **Portrait**: starts at a flattering 2x on the rear camera (1x/2x, pinch 1–3x) and at the full selfie view on the front (.7x/1x), a live preview of the background blur in the viewfinder with face brackets and framing hints, face-priority focus/exposure, and an adjustable blur (ƒ/1.4–ƒ/16). The shutter is free again right after a shot while the photo is finished in the background. A small on-device person-segmentation network (PP-HumanSeg, run with OpenCV) finds the people, with a face-seeded OpenCV GrabCut segmentation as the fallback; a guided filter snaps the cut-out to hair and edges, and the background gets a lens-style disc blur with glowing highlights and matched grain, graded by distance with an on-device depth estimate (Depth Anything V2 Small, run with ONNX Runtime): things near the subject are blurred less than things far behind. Pets and things work too: without a face, the depth estimate picks out the subject (tap and hold to choose it), and the viewfinder previews which one. Keeps the unblurred original too (can be turned off in Settings).
+- **Zoom Enhance** (optional, Photo settings): photos zoomed in 2x or more past a lens (e.g. 4x on the main camera; 2x a high-resolution telephoto, such as 10x on a 48 MP 5x one, counts as a lens) also get an AI-upscaled copy, made on the phone in the background like Pixel's Super Res Zoom. The photo is shrunk to the detail the stretched sensor crop really holds and rebuilt 4x larger by Real-ESRGAN (general x4v3, run with ONNX Runtime), in tiles. The amount of detail it works on is picked from the phone's memory, cores and performance class, and the noise reduction from the light (both can be set by hand). The original is always kept.
 - **Panorama**: tap and sweep; image-tracked cylindrical capture with a live 360° preview strip and level guide, auto-stop at a full circle, and a native C++ stitcher (focal self-calibration, pairwise refinement, drift leveling, gain matching, min-cost seams, multi-band blending).
 - **Video** with audio, pause/resume and snapshots. **QuickTake**: long-press the shutter in Photo mode.
 - **Slow motion** on devices with constrained high-speed capture: 1/4x (120 fps) or 1/8x (240 fps) where supported, with a live viewfinder while recording; files play back in slow motion in any player.
@@ -36,7 +37,7 @@ Compose UI -> `CameraViewModel` (StateFlow) -> `HybridCaptureEngine`, which rout
 - `CameraXProvider`: preview, standard/binned/portrait photos, video, panorama, palm-timer analysis.
 - `Camera2Provider`: Night, HDR, RAW and slow motion. CameraX is released for these and restored afterwards.
 
-Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR via prefab, and ONNX Runtime from its official Maven Central AAR (unpacked by the Gradle build, which has no prefab module for it). Portrait's models (`app/src/main/assets/models/`, see `NOTICE.txt` there): the segmentation is run by OpenCV's DNN module, the depth estimate by ONNX Runtime.
+Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR via prefab, and ONNX Runtime from its official Maven Central AAR (unpacked by the Gradle build, which has no prefab module for it). The models (`app/src/main/assets/models/`, see `NOTICE.txt` there): Portrait's segmentation is run by OpenCV's DNN module, its depth estimate and Zoom Enhance's upscaler by ONNX Runtime. `tools/zoom-enhance` rebuilds the upscaler's ONNX file from the official Real-ESRGAN weights.
 
 `tools/portrait-harness` runs the Portrait pipeline on a desktop, on synthetic scenes and on your own test photos (see its README).
 
@@ -62,6 +63,7 @@ All runtime dependencies are free software:
 | Kotlin stdlib / coroutines | Apache-2.0 |
 | PP-HumanSeg person-segmentation model (`human_segmentation_pphumanseg_2023mar.onnx` from the [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/human_segmentation_pphumanseg), ported from PaddleHub) | Apache-2.0 |
 | Depth Anything V2 Small depth model ([DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2), the ONNX export from [onnx-community](https://huggingface.co/onnx-community/depth-anything-v2-small) unchanged, shipped as `depth_anything_v2_small.onnx`) | Apache-2.0 |
+| Real-ESRGAN general x4v3 upscaler ([xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), both official checkpoints of release v0.2.5.0, strong and weak denoise, in one ONNX file built by `tools/zoom-enhance/export_dni.py`, shipped as `realesr_general_x4v3_dni.onnx`) | BSD-3-Clause |
 
 ## Building
 

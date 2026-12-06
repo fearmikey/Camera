@@ -64,8 +64,28 @@ object ZoomPresets {
         return presets.distinct().sorted()
     }
 
-    /** One physical lens: focal length (mm) and active sensor diagonal (mm). */
-    private data class Lens(val id: String, val focal: Float, val diagonal: Float) {
+    /** Telephoto sensors with at least this many pixels give a sharp 2x crop of a 12 MP photo. */
+    private const val SENSOR_CROP_MIN_PIXELS = 40_000_000L
+
+    /**
+     * Lens stops that Zoom Enhance measures digital zoom from (ZoomEnhance.digitalZoom): the
+     * [presets] at or above 1x (1x, the 2x main-sensor crop, each telephoto) plus twice each
+     * telephoto stop whose sensor has at least [SENSOR_CROP_MIN_PIXELS] (a 2x crop of it still
+     * holds a full 12 MP, e.g. 10x on a Pixel Pro's 48 MP 5x telephoto).
+     */
+    fun enhanceStops(manager: CameraManager, cameraId: String?, presets: List<Float>, maxZoom: Float): List<Float> {
+        val stops = presets.filter { it >= 1f }.toMutableList()
+        if (cameraId != null) {
+            telephotoLenses(manager, cameraId).forEach { (ratio, pixels) ->
+                val stop = TELE_STOPS.lastOrNull { ratio >= it * TELE_TOLERANCE }
+                if (stop != null && pixels >= SENSOR_CROP_MIN_PIXELS && stop * 2 <= maxZoom + 0.01f) stops += stop * 2
+            }
+        }
+        return stops.distinct().sorted()
+    }
+
+    /** One physical lens: focal length (mm), active sensor diagonal (mm) and pixel count. */
+    private data class Lens(val id: String, val focal: Float, val diagonal: Float, val pixels: Long = 0L) {
         /** Proportional to the 35mm-equivalent focal length. */
         val equivalent: Float get() = focal / diagonal
     }
@@ -75,7 +95,11 @@ object ZoomPresets {
      * relative to the main camera.
      */
     @Suppress("UNUSED_PARAMETER")
-    private fun telephotoRatios(manager: CameraManager, cameraId: String, minZoom: Float): List<Float> = try {
+    private fun telephotoRatios(manager: CameraManager, cameraId: String, minZoom: Float): List<Float> =
+        telephotoLenses(manager, cameraId).map { it.first }
+
+    /** Magnification and pixel count of each telephoto lens (see [telephotoRatios]). */
+    private fun telephotoLenses(manager: CameraManager, cameraId: String): List<Pair<Float, Long>> = try {
         val chars = manager.getCameraCharacteristics(cameraId)
         val physical = chars.physicalCameraIds
         val candidates = if (physical.isNotEmpty()) {
@@ -101,11 +125,11 @@ object ZoomPresets {
         }
         // 1x is the main camera, which has the largest sensor on every multi-camera phone.
         val main = lenses.maxByOrNull { it.diagonal }
-        val ratios = if (main == null) emptyList() else lenses.map { it.equivalent / main.equivalent }
+        val ratios = if (main == null) emptyList() else lenses.map { (it.equivalent / main.equivalent) to it.pixels }
         Log.i(TAG, "camera $cameraId lenses=" + all.joinToString { l ->
-            "${l.id}(f=${l.focal}mm, diag=${"%.2f".format(l.diagonal)}mm)"
-        } + " kept=" + lenses.map { it.id } + " ratios=" + ratios.map { "%.2f".format(it) })
-        ratios.filter { it > 1.5f }
+            "${l.id}(f=${l.focal}mm, diag=${"%.2f".format(l.diagonal)}mm, ${l.pixels / 1_000_000}MP)"
+        } + " kept=" + lenses.map { it.id } + " ratios=" + ratios.map { "%.2f".format(it.first) })
+        ratios.filter { it.first > 1.5f }
     } catch (e: Exception) {
         Log.w(TAG, "Unable to read lens focal lengths: ${e.message}")
         emptyList()
@@ -119,6 +143,7 @@ object ZoomPresets {
         val sx = if (pixels != null && active != null && pixels.width > 0) active.width().toFloat() / pixels.width else 1f
         val sy = if (pixels != null && active != null && pixels.height > 0) active.height().toFloat() / pixels.height else 1f
         val diagonal = hypot(physical.width * sx, physical.height * sy)
-        return if (diagonal > 0f && focal > 0f) Lens(id, focal, diagonal) else null
+        val count = pixels?.let { it.width.toLong() * it.height } ?: 0L
+        return if (diagonal > 0f && focal > 0f) Lens(id, focal, diagonal, count) else null
     }
 }

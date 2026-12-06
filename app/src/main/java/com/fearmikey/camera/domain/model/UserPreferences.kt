@@ -35,6 +35,10 @@ data class UserPreferences(
     val portraitKeepOriginal: Boolean = true,
     /** Slow-motion capture rate (fps); the closest rate the camera offers is used (see [SlowMotion]). */
     val slowMotionFps: Int = SlowMotion.DEFAULT_FPS,
+    /** Zoom Enhance: AI-upscaled copies of 12 MP photos taken far past a lens (see [ZoomEnhance]). */
+    val zoomEnhance: Boolean = false,
+    val zoomEnhanceDetail: ZoomEnhanceDetail = ZoomEnhanceDetail.AUTO,
+    val zoomEnhanceDenoise: ZoomEnhanceDenoise = ZoomEnhanceDenoise.AUTO,
 ) {
     /** Flash behavior for CameraX captures (Auto Night never fires the flash). */
     val effectiveFlashMode: FlashMode

@@ -6,6 +6,7 @@ import android.graphics.PointF
 import android.graphics.RectF
 import android.util.Log
 import androidx.camera.core.ImageProxy
+import com.fearmikey.camera.domain.model.ZoomEnhancePlan
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -38,6 +39,7 @@ private fun readAssetDirect(context: Context, path: String): ByteBuffer =
  *  - HDR exposure fusion (OpenCV Mertens)
  *  - Portrait background blur ([PortraitSegmenter]: OpenCV DNN person segmentation or GrabCut,
  *    lens bokeh graded by an ONNX Runtime depth estimate)
+ *  - Zoom Enhance ([ZoomEnhancer]: Real-ESRGAN upscaling with ONNX Runtime)
  */
 class ImageProcessor(
     private val context: Context,
@@ -45,7 +47,10 @@ class ImageProcessor(
         loadModel = { readAssetDirect(context, PortraitSegmenter.MODEL_ASSET) },
         loadDepthModel = { readAssetDirect(context, PortraitSegmenter.DEPTH_MODEL_ASSET) },
     ),
-    private val gpuProcessor: GpuImageProcessor = GpuImageProcessor()
+    private val gpuProcessor: GpuImageProcessor = GpuImageProcessor(),
+    private val zoomEnhancer: ZoomEnhancer = ZoomEnhancer(
+        loadModel = { readAssetDirect(context, ZoomEnhancer.MODEL_ASSET) },
+    ),
 ) {
 
     init {
@@ -114,6 +119,12 @@ class ImageProcessor(
         strength: Float = 1f,
         focus: PointF? = null,
     ): PortraitSegmenter.Result = portraitSegmenter.applyBokeh(baseBitmap, faces, strength, focus)
+
+    /**
+     * Zoom Enhance: an upscaled copy of [photo] (same size) following [plan], or null when it
+     * fails. Slow (seconds): call it off the main thread, one photo at a time.
+     */
+    fun enhanceZoom(photo: Bitmap, plan: ZoomEnhancePlan): ZoomEnhancer.Result? = zoomEnhancer.enhance(photo, plan)
 
     private companion object {
         const val TAG = "ImageProcessor"

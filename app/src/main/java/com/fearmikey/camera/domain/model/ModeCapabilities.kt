@@ -84,6 +84,13 @@ data class ModeCapabilities(
     val supportsSlowMotionSpeed: Boolean,
     /** Zoom can still change while recording (Camera2 recordings fix zoom at the start). */
     val supportsZoomWhileRecording: Boolean,
+    /** The Zoom Enhance switch is offered (Photo, rear camera). */
+    val showsZoomEnhance: Boolean,
+    /**
+     * A shot here can get a Zoom Enhance copy (when it is on and the zoom is far enough): only
+     * the CameraX 12 MP (binned) photo has it, not full resolution, RAW, HDR or Night.
+     */
+    val zoomEnhanceApplies: Boolean,
 ) {
     val isVideo: Boolean get() = CameraModes.isVideo(mode)
 
@@ -151,6 +158,9 @@ data class ModeCapabilities(
                     staticPipeline == CapturePipeline.SLOW_MO || staticPipeline == CapturePipeline.TIME_LAPSE,
                 supportsSlowMotionSpeed = mode == CameraMode.SLOW_MO,
                 supportsZoomWhileRecording = !CameraModes.isCamera2Video(mode),
+                showsZoomEnhance = mode == CameraMode.PHOTO && rear,
+                zoomEnhanceApplies = mode == CameraMode.PHOTO && rear && staticPipeline == CapturePipeline.PHOTO &&
+                    prefs.resolution == ResolutionMode.MP_12,
             )
         }
 

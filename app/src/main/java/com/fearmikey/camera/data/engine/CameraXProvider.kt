@@ -35,6 +35,7 @@ import com.fearmikey.camera.data.engine.processing.PanoramaFrameAnalyzer
 import com.fearmikey.camera.data.engine.processing.PanoramaSession
 import com.fearmikey.camera.data.engine.processing.PanoramaTooShortException
 import com.fearmikey.camera.data.engine.processing.PortraitSegmenter
+import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
@@ -46,6 +47,8 @@ import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.ResolutionMode
 import com.fearmikey.camera.domain.model.UserPreferences
 import com.fearmikey.camera.domain.model.ViewfinderExposure
+import com.fearmikey.camera.domain.model.ZoomEnhance
+import com.fearmikey.camera.domain.model.ZoomEnhancePlan
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,6 +116,16 @@ class CameraXProvider(
     /** Portraits are blurred and saved one at a time, off the capture path. */
     private val portraitQueue = Mutex()
     private val pendingPortraits = AtomicInteger(0)
+    /** Zoom Enhance copies are made and saved one at a time, off the capture path. */
+    private val enhanceQueue = Mutex()
+    private val pendingEnhancements = AtomicInteger(0)
+    /** What Zoom Enhance's Auto detail level decides on (read once). */
+    private val deviceSpecs by lazy { ZoomEnhancer.deviceSpecs(context) }
+    /**
+     * The viewfinder's sensitivity (ISO x post-RAW boost / 100) from the latest preview frame;
+     * null until one arrives. Zoom Enhance's Auto denoise follows it. Written on the camera thread.
+     */
+    @Volatile private var previewIso: Int? = null
     @Volatile private var isLowLight = false
     private var lowLightFrameCounter = 0
     private var lowLightPending = 0
@@ -155,6 +168,8 @@ class CameraXProvider(
     /** Zoom presets per camera id (lens metadata never changes; capabilities refresh on every bind). */
     /** Per camera id: zoom preset ratios and the zoom label scale (ZoomPresets). */
     private val zoomPresetCache = mutableMapOf<String, Pair<List<Float>, Float>>()
+    /** Per camera id: the lens stops Zoom Enhance measures digital zoom from (ZoomPresets.enhanceStops). */
+    private val enhanceStopCache = mutableMapOf<String, List<Float>>()
 
     private val actionSound = MediaActionSound().apply {
         // Preloaded so the chimes play without decode latency.
@@ -966,6 +981,12 @@ class CameraXProvider(
             val scale = ZoomPresets.labelScale(manager, c2.cameraId, isFront)
             ZoomPresets.compute(manager, c2.cameraId, minZoom, maxZoom, isFront, scale) to scale
         }
+        if (!isFront) {
+            enhanceStopCache.getOrPut(c2.cameraId) {
+                val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                ZoomPresets.enhanceStops(manager, c2.cameraId, presets, maxZoom)
+            }
+        }
 
         return CameraHardwareCapabilities(
             isoRange = isoRange,
@@ -1137,6 +1158,10 @@ class CameraXProvider(
                 result: android.hardware.camera2.TotalCaptureResult
             ) {
                 trackPinnedFocus(result)
+                result[android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY]?.let { iso ->
+                    val gain = result[android.hardware.camera2.CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST] ?: 100
+                    previewIso = iso * gain.coerceAtLeast(100) / 100
+                }
                 if (!monitor || currentMode != CameraMode.PHOTO) return
                 if (++lowLightFrameCounter % 15 != 0) return
                 val exposure = result[android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME] ?: return
@@ -1560,15 +1585,37 @@ class CameraXProvider(
             return
         }
         val location = locationProvider()
+        // Zoom Enhance decides on the zoom, lenses and light at the shutter (see enhanceAndSave).
+        val prefs = currentPrefs
+        val zoom = zoomRatio
+        val lensStops = if (prefs.zoomEnhance && !isFrontCamera) currentLensStops() else null
+        val iso = previewIso
+        val shutterAt = System.currentTimeMillis()
 
         capture.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 setShutterDone()
                 scope.launch(Dispatchers.Default) {
                     try {
-                        val binned = processor.processPixelBinning(image)
-                            ?.let { cropToViewfinder(it) }
-                            ?: throw Exception("Pixel binning failed")
+                        // The frame goes back to CameraX as soon as it is binned: an enhanced
+                        // photo is finished long after the next shots.
+                        val binned = try {
+                            processor.processPixelBinning(image)
+                                ?.let { cropToViewfinder(it) }
+                                ?: throw Exception("Pixel binning failed")
+                        } finally {
+                            image.close()
+                        }
+                        val plan = lensStops?.let {
+                            ZoomEnhance.plan(
+                                binned.width, binned.height, zoom, it,
+                                prefs.zoomEnhanceDetail, prefs.zoomEnhanceDenoise, iso, deviceSpecs,
+                            )
+                        }
+                        if (plan != null) {
+                            enhanceAndSave(binned, plan, zoom, location, shutterAt, onSuccess, onError)
+                            return@launch
+                        }
                         val uri = mediaSaver.saveJpeg(binned, "IMG", location)
                         binned.recycle()
                         withContext(Dispatchers.Main) {
@@ -1577,8 +1624,6 @@ class CameraXProvider(
                     } catch (e: Exception) {
                         Log.e(TAG, "Binned capture failed", e)
                         withContext(Dispatchers.Main) { onError(e) }
-                    } finally {
-                        image.close()
                     }
                 }
             }
@@ -1589,6 +1634,65 @@ class CameraXProvider(
                 onError(exception)
             }
         })
+    }
+
+    /**
+     * Zoom Enhance: saves [photo] as usual, then hands the shutter back (like Portrait) and
+     * saves an upscaled copy (IMG_ENHANCED_, dated 1 ms later so it is the newest item and
+     * the thumbnail), one photo at a time behind the next shots. If the enhancement fails the
+     * original is the result. Recycles [photo].
+     */
+    private suspend fun enhanceAndSave(
+        photo: Bitmap,
+        plan: ZoomEnhancePlan,
+        zoom: Float,
+        location: Location?,
+        shutterAt: Long,
+        onSuccess: (String) -> Unit,
+        onError: (Exception) -> Unit,
+    ) {
+        val handOff = pendingEnhancements.incrementAndGet() <= ENHANCE_MAX_PENDING
+        // Hold the process until the copy is saved, so leaving the app right away doesn't lose it.
+        val appContext = context.applicationContext
+        com.fearmikey.camera.BackgroundSaveService.acquire(appContext)
+        try {
+            if (handOff) withContext(Dispatchers.Main) { captureHandedOffListener?.invoke() }
+            val original = mediaSaver.saveJpeg(photo, "IMG", location, takenAt = shutterAt)
+            val enhanced = enhanceQueue.withLock {
+                val result = processor.enhanceZoom(photo, plan)
+                if (result == null) {
+                    Log.w(TAG, "Zoom Enhance failed; keeping the original only")
+                    null
+                } else {
+                    Log.i(
+                        TAG,
+                        "Zoom Enhance: ${zoom}x (${plan.digitalZoom}x digital), ${photo.width}x${photo.height} " +
+                            "via ${plan.inputWidth}x${plan.inputHeight}, denoise ${plan.denoise}, ${result.elapsedMs} ms"
+                    )
+                    mediaSaver.saveJpeg(
+                        result.bitmap, "IMG_ENHANCED", location,
+                        userComment = ZoomEnhancer.captureNote(plan, zoom, result.elapsedMs),
+                        takenAt = shutterAt + 1,
+                    ).also { result.bitmap.recycle() }
+                }
+            }
+            photo.recycle()
+            val uri = enhanced ?: original
+            withContext(Dispatchers.Main) {
+                if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save photo"))
+            }
+        } finally {
+            pendingEnhancements.decrementAndGet()
+            com.fearmikey.camera.BackgroundSaveService.release(appContext)
+        }
+    }
+
+    /** The current camera's lens stops for Zoom Enhance (ZoomPresets.enhanceStops); 1x until known. */
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun currentLensStops(): List<Float> {
+        val info = camera?.cameraInfo ?: return listOf(1f)
+        val id = androidx.camera.camera2.interop.Camera2CameraInfo.from(info).cameraId
+        return enhanceStopCache[id] ?: zoomPresetCache[id]?.first ?: listOf(1f)
     }
 
     private fun FlashMode.toCameraX(): Int = when (this) {
@@ -1621,6 +1725,8 @@ class CameraXProvider(
         const val PORTRAIT_MAX_PIXELS = 12_600_000L
         // Portraits that may be waiting or in work behind the shutter (see capturePortrait).
         const val PORTRAIT_MAX_PENDING = 2
+        // Zoom Enhance copies that may be waiting or in work behind the shutter (see enhanceAndSave).
+        const val ENHANCE_MAX_PENDING = 2
         // Crop ratios are passed to CameraX as integer Rationals: long side x 1000 / 1000.
         const val CROP_RATIO_SCALE = 1000
     }
