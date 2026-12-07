@@ -37,6 +37,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -156,7 +157,10 @@ fun ProToolBar(
     onResetAll: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Device orientation (0/90/180/270): the tool glyphs turn upright (labels stay, like the mode row). */
+    orientation: Int = 0,
 ) {
+    val glyphRotation by animateIconRotation(orientation)
     Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         HorizontalDivider(color = Color.White.copy(alpha = 0.18f))
         Box(
@@ -195,6 +199,7 @@ fun ProToolBar(
                 modified = false,
                 labelColor = Color.White.copy(alpha = 0.7f),
                 onClick = onResetAll,
+                glyphRotation = { glyphRotation },
             )
             Box(
                 Modifier
@@ -210,6 +215,7 @@ fun ProToolBar(
                     selected = tool == selected,
                     modified = tool.isManual(config, exposureIndex),
                     onClick = { onSelect(tool) },
+                    glyphRotation = { glyphRotation },
                 )
             }
         }
@@ -224,6 +230,8 @@ private fun ToolButton(
     modified: Boolean,
     onClick: () -> Unit,
     labelColor: Color = Color.White,
+    /** Glyph angle in degrees, read in the draw phase. */
+    glyphRotation: () -> Float = { 0f },
 ) {
     // Rounded square that turns into an accent circle when selected.
     val corner by animateDpAsState(if (selected) 28.dp else 16.dp, tween(200), label = "toolCorner")
@@ -241,7 +249,10 @@ private fun ToolButton(
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center
         ) {
-            Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(26.dp))
+            Icon(
+                icon, contentDescription = null, tint = content,
+                modifier = Modifier.size(26.dp).graphicsLayer { rotationZ = glyphRotation() },
+            )
             if (modified && !selected) {
                 Box(
                     Modifier

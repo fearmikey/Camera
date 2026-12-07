@@ -383,6 +383,22 @@ class CameraViewModel(
         startLeveler()
     }
 
+    /**
+     * The app left the screen (full settings, another app, screen off). The camera closes and
+     * reopens at 1x, so a zoom picked before would only live on in the zoom row: start over at
+     * the mode's starting zoom instead (what the engine reapplies when the camera reopens).
+     */
+    fun onStop() {
+        zoomJob?.cancel()
+        zoomJob = null
+        _zoomState.update { it.copy(target = null) }
+        if (_uiState.value.capabilities == null) {
+            pendingDefaultZoom = true
+        } else {
+            applyZoom(zoomPolicy().defaultRatio)
+        }
+    }
+
     fun onPause() {
         sensorManager?.unregisterListener(this)
         if (_uiState.value.isRecording) stopVideo()

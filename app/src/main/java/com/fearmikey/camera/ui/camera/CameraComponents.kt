@@ -3,9 +3,6 @@ package com.fearmikey.camera.ui.camera
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -116,11 +113,7 @@ fun RotatingIconButton(
     background: Color = Color.Unspecified,
 ) {
     val bg = if (background == Color.Unspecified) ControlBackground else background
-    val animated by animateFloatAsState(
-        targetValue = rotation.toFloat(),
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "iconRotation"
-    )
+    val animated by animateIconRotation(rotation)
     IconButton(onClick = onClick, modifier = modifier.background(bg, CircleShape)) {
         // Rotation is read in the draw phase, so the turn animation doesn't recompose the button.
         Icon(
@@ -272,11 +265,7 @@ fun CameraTopBar(
     videoResolutionLabel: String? = null,
     onVideoResolutionClick: () -> Unit = {},
 ) {
-    val animatedRotation by animateFloatAsState(
-        targetValue = rotation.toFloat(),
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "topBarRotation"
-    )
+    val animatedRotation by animateIconRotation(rotation, label = "topBarRotation")
     // Read only in the draw phase (graphicsLayer), so turning the phone doesn't recompose the
     // bar on every animation frame.
     val rotationProvider = { animatedRotation }
