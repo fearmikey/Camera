@@ -262,6 +262,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (::viewModel.isInitialized) viewModel.onStop()
         if (isSecureCamera) {
             finish()
         }
@@ -746,6 +747,7 @@ fun CameraScreen(
                             viewModel.setExposureIndex(0)
                         },
                         onClose = { viewModel.toggleProMode() },
+                        orientation = orientation,
                     )
                 },
             )
@@ -769,6 +771,7 @@ fun CameraScreen(
                 },
                 onPortraitApertureChange = { viewModel.updatePortraitAperture(it) },
                 zoomLabelScale = uiState.zoomLabelScale,
+                orientation = orientation,
                 overrideContent = if (uiState.isHoldStillCapture) {
                     // Night capture: the countdown dial takes the zoom row's place.
                     { com.fearmikey.camera.ui.camera.NightCaptureDial(nightCountdown, uiState.captureStage) }
@@ -1304,12 +1307,8 @@ fun RotatableIcon(
     modifier: Modifier = Modifier,
     tint: Color = Color.White
 ) {
-    val rotation by animateFloatAsState(
-        targetValue = targetRotation.toFloat(),
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "iconRotation"
-    )
-    
+    val rotation by com.fearmikey.camera.ui.camera.animateIconRotation(targetRotation)
+
     Icon(
         imageVector = imageVector,
         contentDescription = contentDescription,
@@ -1530,8 +1529,11 @@ private fun ModeCarousel(
 fun PhotoVideoToggle(
     currentType: CaptureType,
     onTypeSelected: (CaptureType) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Device orientation (0/90/180/270): the glyphs turn upright, the pill stays put. */
+    orientation: Int = 0,
 ) {
+    val glyphRotation by com.fearmikey.camera.ui.camera.animateIconRotation(orientation)
     val darkGray = com.fearmikey.camera.ui.camera.ControlBackground
     val segmentWidth = 44.dp
     val segmentHeight = 40.dp
@@ -1572,7 +1574,7 @@ fun PhotoVideoToggle(
                     Icons.Default.CameraAlt,
                     contentDescription = "Photo",
                     tint = photoTint,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = glyphRotation }
                 )
             }
             Box(
@@ -1586,7 +1588,7 @@ fun PhotoVideoToggle(
                     Icons.Default.Videocam,
                     contentDescription = "Video",
                     tint = videoTint,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(22.dp).graphicsLayer { rotationZ = glyphRotation }
                 )
             }
         }
@@ -1610,6 +1612,8 @@ fun ZoomSwitcher(
     targetZoom: Float? = null,
     /** Zoom ratio -> label (0.7 on wide selfie cameras: full view reads ".7x"). */
     labelScale: Float = 1f,
+    /** Label angle in degrees (animateIconRotation), read in the draw phase. */
+    labelRotation: () -> Float = { 0f },
 ) {
     val view = LocalView.current
     val pillSize = 42.dp
@@ -1670,6 +1674,7 @@ fun ZoomSwitcher(
                             modifier = Modifier.graphicsLayer {
                                 scaleX = textScale
                                 scaleY = textScale
+                                rotationZ = labelRotation()
                             }
                         )
                     }
@@ -1706,12 +1711,15 @@ fun ViewfinderZoomControls(
     onPortraitApertureChange: (Float) -> Unit = {},
     /** CameraUiState.zoomLabelScale. */
     zoomLabelScale: Float = 1f,
+    /** Device orientation (0/90/180/270): the preset labels turn upright. */
+    orientation: Int = 0,
     /** Shown instead of the zoom row (the open manual-controls dial). */
     overrideContent: (@Composable () -> Unit)? = null,
     /** Floats above the zoom row, within thumb reach (the scanned-code chip). */
     aboveContent: @Composable () -> Unit = {},
 ) {
     val alpha by animateFloatAsState(if (visible) 1f else 0f, label = "zoomChrome")
+    val labelRotation by com.fearmikey.camera.ui.camera.animateIconRotation(orientation, label = "zoomLabelRotation")
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1743,6 +1751,7 @@ fun ViewfinderZoomControls(
                 onZoomSelected = { if (visible) onZoomChanged(it) },
                 targetZoom = zoomTarget(),
                 labelScale = zoomLabelScale,
+                labelRotation = { labelRotation },
             )
         }
     }
@@ -1993,6 +2002,7 @@ fun CameraControls(
                 currentType = captureType,
                 onTypeSelected = { if (canSwitch) onTypeSelected(it) },
                 modifier = Modifier.alpha(if (isRecording) 0.38f else 1f),
+                orientation = orientation,
             )
 
             if (speedLabel != null) {

@@ -143,6 +143,17 @@ class CameraXProvider(
     private var exposureIndex: Int = 0
     /** Last requested zoom; re-applied after a rebind (CameraX resets zoom when the camera closes). */
     private var zoomRatio: Float = 1f
+    /** Camera whose state [cameraOpenObserver] watches (the bound one), or null. */
+    private var observedCameraInfo: CameraInfo? = null
+    /**
+     * The camera also closes without a rebind when the app goes to the background (full settings,
+     * another app) and CameraX reopens it at 1x: put the requested zoom back each time it opens.
+     * Observed with the lifecycle owner, so it gets the latest state on returning; reapplying the
+     * same zoom to an open camera is harmless.
+     */
+    private val cameraOpenObserver = androidx.lifecycle.Observer<CameraState> { state ->
+        if (state.type == CameraState.Type.OPEN) camera?.cameraControl?.setZoomRatio(zoomRatio)
+    }
     /** Visible viewfinder width / height (setViewfinderAspectRatio); null until measured. */
     private var viewfinderWOverH: Float? = null
 
@@ -488,6 +499,9 @@ class CameraXProvider(
             }
         }
         camera = bound
+        observedCameraInfo?.cameraState?.removeObserver(cameraOpenObserver)
+        observedCameraInfo = bound?.cameraInfo
+        bound?.cameraInfo?.cameraState?.observe(lifecycleOwner, cameraOpenObserver)
         // A degraded (essentials-only) session never counts as matching, so the next change rebinds.
         boundSpec = if (bound != null && !degraded) spec else null
         boundPreview = if (bound != null) preview else null
@@ -1400,6 +1414,8 @@ class CameraXProvider(
 
     override fun unbind() {
         cameraProvider?.unbindAll()
+        observedCameraInfo?.cameraState?.removeObserver(cameraOpenObserver)
+        observedCameraInfo = null
         camera = null
         boundSpec = null
         boundPreview = null
