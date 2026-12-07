@@ -1,0 +1,4 @@
+• New name: Aspicio Camera (updates in place; launcher icon still says Camera)
+• Zoom Enhance: optional AI-upscaled copy of photos zoomed far past a lens, made on the phone
+• Night: sharpest frame as reference, shaken frames left out, region-by-region merge for crisper edges
+• Night: countdown and stop-button progress ring start with the shutter press

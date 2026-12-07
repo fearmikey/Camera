@@ -1,10 +1,10 @@
-# Contributing to Camera
+# Contributing to Aspicio Camera
 
 Bug reports, feature requests and pull requests are welcome.
 
 ## What the project will and won't take
 
-Camera ships on F-Droid and runs entirely on the device. That sets a few limits:
+Aspicio Camera ships on F-Droid and runs entirely on the device. That sets a few limits:
 
 - No network access, no Google Play Services, no analytics, no proprietary libraries.
 - No new dependency, ML model, runtime or other binary file without agreeing it in an issue first. The two Portrait models and the Zoom Enhance model are the only binary data files in the repository.
@@ -12,7 +12,7 @@ Camera ships on F-Droid and runs entirely on the device. That sets a few limits:
 
 ## Reporting a bug or requesting a feature
 
-Open an issue at <https://github.com/fearmikey/Camera/issues/new/choose> and pick the form that fits. Camera bugs often depend on the phone and its camera driver, so the device, the Android version or ROM and a log (`adb logcat`) make a fix much more likely.
+Open an issue at <https://github.com/fearmikey/Aspicio-Camera/issues/new/choose> and pick the form that fits. Camera bugs often depend on the phone and its camera driver, so the device, the Android version or ROM and a log (`adb logcat`) make a fix much more likely.
 
 Remove anything personal from photos and logs before attaching them. Photos can carry your location in their metadata.
 
@@ -48,4 +48,4 @@ The maintainer cuts releases: a tag, signed per-ABI APKs on the GitHub release, 
 
 ## License
 
-Camera is licensed under the GNU General Public License, version 3 or later. By opening a pull request you agree that your contribution is licensed under the same terms.
+Aspicio Camera is licensed under the GNU General Public License, version 3 or later. By opening a pull request you agree that your contribution is licensed under the same terms.

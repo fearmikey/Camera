@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Camera runs entirely on the device: no network access, no Google Play Services and no proprietary libraries, and it ships on F-Droid. Requests that fit those limits have the best chance.
+        Aspicio Camera runs entirely on the device: no network access, no Google Play Services and no proprietary libraries, and it ships on F-Droid. Requests that fit those limits have the best chance.
   - type: textarea
     id: problem
     attributes:

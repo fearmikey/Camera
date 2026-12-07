@@ -1,11 +1,11 @@
-# Camera
+# Aspicio Camera
 
 A free and open-source Android camera app with computational photography that runs entirely on-device. No Google Play Services, no proprietary libraries, no analytics and no network access.
 
 ## Features
 
 - **Photo**: GPU pixel binning for clean ~12 MP shots, or full sensor resolution.
-- **Night**: long-exposure metering and a test frame that raises the exposure where auto-exposure has run out (a dark room), then a burst of 6–12 manual exposures taking about 3 seconds (up to 1/8 s each with OIS, 1/15 s without, and up to 1/3 s in the dark) that are aligned to sub-pixel precision and averaged, then brightened by up to 5 EV in linear light to a bright, contrasty night-mode look (measured black point, highlights rolled off in their own color, contrast curve), cleaned of chroma noise, sharpened and dithered from a 16-bit merge (no banding). The viewfinder stays live during the capture with a "Hold still" prompt, an aim guide, a countdown and a stop button that finishes early with the frames taken so far. **Auto Night** (flash setting) uses it automatically for Photo-mode shots in the dark.
+- **Night**: long-exposure metering and a test frame that raises the exposure where auto-exposure has run out (a dark room), then a burst of 6–12 manual exposures taking about 3 seconds (up to 1/8 s each with OIS, 1/15 s without, and up to 1/3 s in the dark) merged with the sharpest of the first frames as the reference: shaken frames are left out, the rest are aligned to sub-pixel precision and merged region by region (an area that moved keeps the reference's content instead of a ghost), then brightened by up to 5 EV in linear light to a bright, contrasty night-mode look (measured black point, highlights rolled off in their own color, contrast curve), cleaned of chroma noise, sharpened and dithered from a 16-bit merge (no banding). The viewfinder stays live during the capture with a "Hold still" prompt, an aim guide, a countdown that starts with the shutter press and fills a ring around the stop button, which finishes early with the frames taken so far. **Auto Night** (flash setting) uses it automatically for Photo-mode shots in the dark.
 - **HDR** (photo option): deterministic -2/0/+2 EV manual exposure bracket, aligned and merged with Mertens exposure fusion.
 - **Long exposure**: handheld, ~2 s of back-to-back base-ISO frames (16–32) aligned and averaged in linear light for silky water, with bright light trails recovered from clipped highlights.
 - **Time lapse**: speeds up 15x (one frame every half second, played at 30 fps).
@@ -43,11 +43,11 @@ Native code (`app/src/main/cpp`) uses OpenCV from the official Maven Central AAR
 
 ## Support
 
-Camera is free, has no ads and never will. If you enjoy it, you can support development at [buymeacoffee.com/ximw7nxi1j](https://buymeacoffee.com/ximw7nxi1j). Bug reports and feature requests are welcome in the [issue tracker](https://github.com/fearmikey/Camera/issues), and pull requests too: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Aspicio Camera is free, has no ads and never will. If you enjoy it, you can support development at [buymeacoffee.com/ximw7nxi1j](https://buymeacoffee.com/ximw7nxi1j). Bug reports and feature requests are welcome in the [issue tracker](https://github.com/fearmikey/Aspicio-Camera/issues), and pull requests too: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-Copyright (C) 2026 the Camera contributors.
+Copyright (C) 2026 the Aspicio Camera contributors.
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE).
 

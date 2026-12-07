@@ -63,7 +63,7 @@ import com.fearmikey.camera.ui.theme.CameraAppTheme
 
 /** External links shown in Settings → About / Support. Opened in the user's browser; the app itself has no network access. */
 object AppLinks {
-    const val SOURCE_CODE = "https://github.com/fearmikey/Camera"
+    const val SOURCE_CODE = "https://github.com/fearmikey/Aspicio-Camera"
     const val ISSUES = "$SOURCE_CODE/issues"
     const val CHANGELOG = "$SOURCE_CODE/blob/master/CHANGELOG.md"
     const val LICENSE = "$SOURCE_CODE/blob/master/LICENSE"
@@ -289,7 +289,7 @@ fun SettingsList(
         item { AppInfoCard(versionName) }
         item {
             SettingsGroup("About") {
-                SettingsItem(Icons.Outlined.Code, "Source code", "github.com/fearmikey/Camera", external = true, onClick = { actions.onOpenUrl(AppLinks.SOURCE_CODE) })
+                SettingsItem(Icons.Outlined.Code, "Source code", "github.com/fearmikey/Aspicio-Camera", external = true, onClick = { actions.onOpenUrl(AppLinks.SOURCE_CODE) })
                 SettingsItem(Icons.Outlined.NewReleases, "What's new", "Changelog for every release", external = true, onClick = { actions.onOpenUrl(AppLinks.CHANGELOG) })
                 SettingsItem(Icons.Outlined.BugReport, "Report an issue", "Bugs and feature requests on GitHub", external = true, onClick = { actions.onOpenUrl(AppLinks.ISSUES) })
                 SettingsItem(Icons.Outlined.Gavel, "License", "GNU General Public License v3.0 or later", onClick = { dialog = SettingsDialog.LICENSE })
@@ -493,7 +493,7 @@ private fun LicenseDialog(onViewFull: () -> Unit, onDismiss: () -> Unit) {
         title = { Text("GNU GPL v3.0 or later") },
         text = {
             Text(
-                text = "Copyright (C) 2026 the Camera contributors.\n\n" +
+                text = "Copyright (C) 2026 the Aspicio Camera contributors.\n\n" +
                     "This program is free software: you can redistribute it and/or modify it under the terms of the " +
                     "GNU General Public License as published by the Free Software Foundation, either version 3 of the " +
                     "License, or (at your option) any later version.\n\n" +

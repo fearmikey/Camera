@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.9] - 2026-12-07
+
+### Added
+- The app is now called Aspicio Camera. The launcher icon still says Camera, and the app ID is unchanged, so it updates in place. The source code moved to https://github.com/fearmikey/Aspicio-Camera (old links redirect).
+- Zoom Enhance (optional, Photo settings): photos taken at 2x or more past a lens (for example 4x on the main camera) also get an AI-upscaled copy, made on the phone in the background like Pixel's Super Res Zoom. It uses Real-ESRGAN (general x4v3, BSD-3-Clause, a 9.8 MB model run with ONNX Runtime). The detail level is picked to suit the phone and the noise reduction follows the light; both can be set in Settings. The original is always kept. Works with 12 MP photos on the rear camera.
+
+### Improved
+- Night: the sharpest of the first frames is now the reference, shaken frames are left out, and the rest are merged region by region, so a frame with hand shake or a moving subject no longer blurs or doubles edges.
+- Night: the countdown, its dial and a progress ring around the stop button appear as soon as you press the shutter, and the countdown never jumps back up.
+
 ## [1.2.8] - 2026-12-05
 
 ### Improved

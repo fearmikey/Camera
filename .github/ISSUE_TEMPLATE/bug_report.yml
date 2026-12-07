@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in Camera does not work as it should
+description: Something in Aspicio Camera does not work as it should
 labels: ["bug", "needs-triage"]
 body:
   - type: markdown
