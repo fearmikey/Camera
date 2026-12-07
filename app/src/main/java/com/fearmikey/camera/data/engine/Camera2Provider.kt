@@ -42,6 +42,7 @@ import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CapturePipeline
 import com.fearmikey.camera.domain.model.FlashMode
 import com.fearmikey.camera.domain.model.FrameGeometry
+import com.fearmikey.camera.domain.model.HdrBracket
 import com.fearmikey.camera.domain.model.HighSpeedConfig
 import com.fearmikey.camera.domain.model.SlowMotion
 import com.fearmikey.camera.domain.model.ImageSaveMode
@@ -509,9 +510,38 @@ class Camera2Provider(
         var lastExposure: Long? = null
         var lastIso: Int? = null
         var lastBoost: Int? = null
+        var failedFrames = 0
+        var lastResult: CaptureResult? = null
+        // Reports once: when AE/AF settle, or when the time is up however results arrive. Some
+        // drivers (Qualcomm CamX, e.g. Redmi Note 13 Pro 5G on LineageOS) fail the result
+        // metadata of these frames, so onCaptureCompleted may never come; the timer below still
+        // ends the warm-up. All callbacks run on the background handler thread.
+        fun fire(result: CaptureResult?, why: String) {
+            if (!fired.compareAndSet(false, true)) return
+            try {
+                session.stopRepeating()
+            } catch (_: Exception) {
+            }
+            Log.i(TAG, "Warm-up done ($why): $frames frames, $failedFrames failed, ${System.currentTimeMillis() - start} ms")
+            onReady(
+                Meter(
+                    result?.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    result?.get(CaptureResult.SENSOR_SENSITIVITY),
+                    result?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+                    result?.get(CaptureResult.LENS_FOCUS_DISTANCE),
+                )
+            )
+        }
+        backgroundHandler?.postDelayed({ fire(lastResult, "timer") }, timeout + WARMUP_GRACE_MS)
         session.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, failure: CaptureFailure) {
+                failedFrames++
+                if (System.currentTimeMillis() - start > timeout) fire(lastResult, "timeout, failed results")
+            }
+
             override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                 frames++
+                lastResult = result
                 val ae = result[CaptureResult.CONTROL_AE_STATE]
                 val af = result[CaptureResult.CONTROL_AF_STATE]
                 val exposureNow = result[CaptureResult.SENSOR_EXPOSURE_TIME]
@@ -534,20 +564,7 @@ class Camera2Provider(
                         af == CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED))
                 val timedOut = System.currentTimeMillis() - start > timeout
                 if ((frames >= 5 && aeDone && afDone) || timedOut) {
-                    if (fired.compareAndSet(false, true)) {
-                        try {
-                            s.stopRepeating()
-                        } catch (_: Exception) {
-                        }
-                        onReady(
-                            Meter(
-                                result[CaptureResult.SENSOR_EXPOSURE_TIME],
-                                result[CaptureResult.SENSOR_SENSITIVITY],
-                                result[CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST],
-                                result[CaptureResult.LENS_FOCUS_DISTANCE],
-                            )
-                        )
-                    }
+                    fire(result, if (timedOut) "timeout" else "converged")
                 }
             }
         }, backgroundHandler)
@@ -1064,7 +1081,13 @@ class Camera2Provider(
         val size = pickSize(chars, ImageFormat.JPEG, MAX_HDR_PIXELS)
         val rotation = outputRotation(chars)
         val location = locationProvider()
-        val frames = mutableListOf<Bitmap>()
+        // Frames by bracket index, so a missing one can't shift the order fusion expects.
+        val frames = arrayOfNulls<Bitmap>(HDR_EV_STOPS.size)
+        // Brackets accounted for: images that arrived plus frames reported lost.
+        var received = 0
+        // Merging runs once: when every bracket is accounted for, or from the watchdog with
+        // what arrived. All of this runs on the background handler thread.
+        val finished = AtomicBoolean(false)
 
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, HDR_EV_STOPS.size)
         val (texture, warmup) = createWarmupSurface(chars)
@@ -1072,35 +1095,57 @@ class Camera2Provider(
             reader.close()
             warmup.release()
             texture.release()
-            frames.forEach { it.recycle() }
-            frames.clear()
+            frames.forEach { it?.recycle() }
+            frames.fill(null)
+        }
+
+        fun mergeAndSave(why: String) {
+            if (!finished.compareAndSet(false, true)) return
+            val got = frames.filterNotNull()
+            Log.i(TAG, "HDR: merging ${got.size}/${HDR_EV_STOPS.size} frames ($why)")
+            try {
+                val fused = when (HdrBracket.mergeFor(got.size)) {
+                    HdrBracket.Merge.FUSE -> fuseWithFallback(got)
+                    HdrBracket.Merge.SINGLE -> got[0].copy(Bitmap.Config.ARGB_8888, true)
+                    HdrBracket.Merge.NONE -> throw Exception("HDR: the camera returned no frames")
+                }
+                reportProgress(PROGRESS_MERGED)
+                val upright = finishBitmap(rotate(fused, rotation), chars)
+                val uri = mediaSaver.saveJpeg(upright, "HDR", location)
+                upright.recycle()
+                if (uri != null) {
+                    reportProgress(1f)
+                    onSuccess(uri.toString())
+                } else {
+                    onError(Exception("Failed to save HDR photo"))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "HDR failed", e)
+                onError(e)
+            } finally {
+                cleanup()
+            }
+        }
+
+        fun frameLost(why: String) {
+            received++
+            if (HdrBracket.allAccountedFor(received, HDR_EV_STOPS.size)) mergeAndSave(why)
         }
 
         reader.setOnImageAvailableListener({ r ->
             val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
             val bitmap = image.use { decodeJpeg(it) }
-            if (bitmap != null) frames.add(bitmap)
-            // Fusion is the slow part of HDR, so frames only fill part of the ring.
-            reportProgress(PROGRESS_METERED + (HDR_PROGRESS_FRAMES_END - PROGRESS_METERED) * frames.size / HDR_EV_STOPS.size)
-            if (frames.size == HDR_EV_STOPS.size) {
-                try {
-                    val fused = processor.fuseHdrFrames(frames) ?: throw Exception("HDR fusion failed")
-                    reportProgress(PROGRESS_MERGED)
-                    val upright = finishBitmap(rotate(fused, rotation), chars)
-                    val uri = mediaSaver.saveJpeg(upright, "HDR", location)
-                    upright.recycle()
-                    if (uri != null) {
-                        reportProgress(1f)
-                        onSuccess(uri.toString())
-                    } else {
-                        onError(Exception("Failed to save HDR photo"))
-                    }
-                } catch (e: Exception) {
-                    onError(e)
-                } finally {
-                    cleanup()
-                }
+            if (finished.get()) {
+                bitmap?.recycle()
+                return@setOnImageAvailableListener
             }
+            // JPEGs of a burst arrive in request order.
+            if (bitmap != null && received < frames.size) frames[received] = bitmap else bitmap?.recycle()
+            received++
+            // Fusion is the slow part of HDR, so frames only fill part of the ring.
+            val counted = received.coerceAtMost(HDR_EV_STOPS.size)
+            reportProgress(PROGRESS_METERED + (HDR_PROGRESS_FRAMES_END - PROGRESS_METERED) * counted / HDR_EV_STOPS.size)
+            if (HdrBracket.allAccountedFor(received, HDR_EV_STOPS.size)) mergeAndSave("all frames")
         }, backgroundHandler)
 
         createSession(camera, listOf(warmup, reader.surface), onConfigured = { session ->
@@ -1108,6 +1153,7 @@ class Camera2Provider(
                 reportProgress(PROGRESS_METERED)
                 try {
                     val manual = supportsManualSensor(chars) && meter.exposureNs != null && meter.iso != null
+                    Log.i(TAG, "HDR: bursting ${HDR_EV_STOPS.size} frames, ${if (manual) "manual" else "AE compensation"} brackets")
                     val requests = HDR_EV_STOPS.map { ev ->
                         camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                             addTarget(reader.surface)
@@ -1127,19 +1173,61 @@ class Camera2Provider(
                     }
                     session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
-                            onError(Exception("HDR frame capture failed: ${f.reason}"))
-                            cleanup()
+                            // Only a lost image matters: failed metadata with the image captured
+                            // still delivers the JPEG (CamX drivers fail metadata routinely).
+                            Log.w(TAG, "HDR frame failed: reason ${f.reason}, image captured ${f.wasImageCaptured()}")
+                            if (!f.wasImageCaptured()) frameLost("frames lost")
+                        }
+
+                        override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, target: Surface, frameNumber: Long) {
+                            Log.w(TAG, "HDR frame buffer lost")
+                            frameLost("buffer lost")
                         }
                     }, backgroundHandler)
+                    // Never wait out the 30 s capture timeout: merge whatever arrived in time.
+                    backgroundHandler?.postDelayed(
+                        { mergeAndSave("watchdog") },
+                        HdrBracket.watchdogMs(manual, HDR_MAX_EXPOSURE_NS, HDR_EV_STOPS.size),
+                    )
                 } catch (e: Exception) {
-                    onError(e)
-                    cleanup()
+                    if (finished.compareAndSet(false, true)) {
+                        onError(e)
+                        cleanup()
+                    }
                 }
             }
         }, onFailed = {
-            onError(Exception("HDR session configuration failed"))
-            cleanup()
+            if (finished.compareAndSet(false, true)) {
+                onError(Exception("HDR session configuration failed"))
+                cleanup()
+            }
         })
+    }
+
+    /**
+     * Fuses HDR brackets without failing the shot: full size first; if that fails (Mertens needs
+     * several hundred MB at 8 MP, so OpenCV can run out of memory) at about
+     * [HdrBracket.FALLBACK_PIXELS]; as a last resort the normal (middle) exposure on its own.
+     */
+    private fun fuseWithFallback(frames: List<Bitmap>): Bitmap {
+        val start = System.currentTimeMillis()
+        processor.fuseHdrFrames(frames)?.let {
+            Log.i(TAG, "HDR: fused at full size in ${System.currentTimeMillis() - start} ms")
+            return it
+        }
+        HdrBracket.fallbackSize(frames[0].width, frames[0].height)?.let { (w, h) ->
+            val small = frames.map { Bitmap.createScaledBitmap(it, w, h, true) }
+            try {
+                processor.fuseHdrFrames(small)?.let {
+                    Log.w(TAG, "HDR: full-size fusion failed; fused at ${w}x$h in ${System.currentTimeMillis() - start} ms")
+                    return it
+                }
+            } finally {
+                small.forEach { it.recycle() }
+            }
+        }
+        Log.w(TAG, "HDR: fusion failed; saving the normal exposure only")
+        return frames[HdrBracket.fallbackFrameIndex(frames.size)].copy(Bitmap.Config.ARGB_8888, true)
     }
 
     /** Sets a manual exposure [ev] stops away from the metered exposure. */
@@ -1891,6 +1979,8 @@ class Camera2Provider(
         const val HANDHELD_MIN_EXPOSURE_NS = 33_000_000L // never cap below 1/30 s, even zoomed in
         const val MAX_PLAN_GAIN = 4.0 // Long exposure: brightness the sensor couldn't reach, applied in the merge
         const val HDR_MAX_EXPOSURE_NS = 250_000_000L
+        /** Warm-up ends this long after its limit even if no frame result ever arrives (CamX). */
+        const val WARMUP_GRACE_MS = 300L
         const val CAPTURE_TIMEOUT_MS = 30_000L // up to 32 full-resolution frames + merge on slow phones
         // Shutter ring progress per stage (multi-frame captures).
         const val PROGRESS_METERED = 0.08f

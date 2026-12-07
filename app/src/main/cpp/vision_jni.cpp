@@ -41,12 +41,13 @@ namespace {
 class LockedBitmap {
 public:
     LockedBitmap(JNIEnv* env, jobject bitmap) : mEnv(env), mBitmap(bitmap) {
-        if (AndroidBitmap_getInfo(env, bitmap, &mInfo) < 0) return;
+        if ((mError = AndroidBitmap_getInfo(env, bitmap, &mInfo)) < 0) return;
         if (mInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
-            LOGE("Bitmap must be ARGB_8888");
+            LOGE("Bitmap must be ARGB_8888 (format %d)", static_cast<int>(mInfo.format));
+            mError = -100;
             return;
         }
-        if (AndroidBitmap_lockPixels(env, bitmap, &mPixels) < 0) {
+        if ((mError = AndroidBitmap_lockPixels(env, bitmap, &mPixels)) < 0) {
             mPixels = nullptr;
             return;
         }
@@ -59,6 +60,8 @@ public:
     }
 
     bool ok() const { return mPixels != nullptr; }
+    /** AndroidBitmap result code of the failed step (negative), -100 = wrong format. */
+    int error() const { return mError; }
     cv::Mat& mat() { return mMat; }
 
 private:
@@ -66,6 +69,7 @@ private:
     jobject mBitmap;
     AndroidBitmapInfo mInfo{};
     void* mPixels = nullptr;
+    int mError = 0;
     cv::Mat mMat;
 };
 
@@ -796,6 +800,30 @@ double millisSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
+/**
+ * HDR: aligns every frame to the middle exposure with whole-pixel MTB shifts, in place, keeping
+ * the full size: edges a shift uncovers repeat their border pixels instead of being cropped away.
+ * (AlignMTB with cut = true cropped the frames by the shift, so with any hand movement the fused
+ * image came out a pixel or two smaller than the output bitmap and the fusion failed.)
+ */
+void alignToMiddle(std::vector<cv::Mat>& rgb8) {
+    const size_t ref = rgb8.size() / 2;
+    cv::Mat refGray;
+    cv::cvtColor(rgb8[ref], refGray, cv::COLOR_RGB2GRAY);
+    cv::Ptr<cv::AlignMTB> mtb = cv::createAlignMTB(6, 4, false);
+    for (size_t i = 0; i < rgb8.size(); ++i) {
+        if (i == ref) continue;
+        cv::Mat gray;
+        cv::cvtColor(rgb8[i], gray, cv::COLOR_RGB2GRAY);
+        const cv::Point shift = mtb->calculateShift(refGray, gray);
+        if (shift == cv::Point(0, 0)) continue;
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
+        cv::Mat moved;
+        cv::warpAffine(rgb8[i], moved, m, rgb8[i].size(), cv::INTER_NEAREST, cv::BORDER_REPLICATE);
+        rgb8[i] = moved;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -934,13 +962,23 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
     if (count < 2) return JNI_FALSE;
 
     try {
+        // Lock the output first: if it can't be written, fail in milliseconds instead of after
+        // seconds of fusion. It stays locked until we return.
+        LockedBitmap out(env, outBitmap);
+        if (!out.ok()) {
+            LOGE("HDR fusion: output bitmap couldn't be locked (error %d)", out.error());
+            return JNI_FALSE;
+        }
         std::vector<cv::Mat> frames;
         frames.reserve(static_cast<size_t>(count));
         for (jsize i = 0; i < count; ++i) {
             jobject bmp = env->GetObjectArrayElement(inputs, i);
             {
                 LockedBitmap in(env, bmp);
-                if (!in.ok()) return JNI_FALSE;
+                if (!in.ok()) {
+                    LOGE("HDR fusion: input bitmap %d couldn't be locked (error %d)", static_cast<int>(i), in.error());
+                    return JNI_FALSE;
+                }
                 cv::Mat rgb;
                 cv::cvtColor(in.mat(), rgb, cv::COLOR_RGBA2RGB);
                 frames.push_back(rgb);
@@ -948,25 +986,31 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
             env->DeleteLocalRef(bmp);
         }
         for (const auto& f : frames) {
-            if (f.size() != frames[0].size()) return JNI_FALSE;
+            if (f.size() != frames[0].size()) {
+                LOGE("HDR fusion: frame sizes differ");
+                return JNI_FALSE;
+            }
         }
+        LOGI("HDR fusion: %d frames of %dx%d", static_cast<int>(count), frames[0].cols, frames[0].rows);
 
-        std::vector<cv::Mat> aligned;
-        cv::createAlignMTB(6, 4, true)->process(frames, aligned);
-        frames.clear();
+        // Whole-pixel alignment to the middle exposure that keeps the full size.
+        alignToMiddle(frames);
 
         cv::Mat fused;
-        cv::createMergeMertens(1.0f, 1.0f, 1.0f)->process(aligned, fused);
-        aligned.clear();
+        cv::createMergeMertens(1.0f, 1.0f, 1.0f)->process(frames, fused);
+        frames.clear();
 
         cv::Mat rgb8;
         fused.convertTo(rgb8, CV_8UC3, 255.0);
 
-        LockedBitmap out(env, outBitmap);
-        if (!out.ok() || out.mat().size() != rgb8.size()) return JNI_FALSE;
+        if (out.mat().size() != rgb8.size()) {  // not expected any more (alignment keeps the size)
+            LOGI("HDR fusion: result %dx%d, output %dx%d; resizing", rgb8.cols, rgb8.rows,
+                 out.mat().cols, out.mat().rows);
+            cv::resize(rgb8, rgb8, out.mat().size(), 0, 0, cv::INTER_AREA);
+        }
         writeRgbToRgba(rgb8, out.mat());
         return JNI_TRUE;
-    } catch (const cv::Exception& e) {
+    } catch (const std::exception& e) {  // cv::Exception, std::bad_alloc (Mertens is memory-hungry)
         LOGE("HDR fusion failed: %s", e.what());
         return JNI_FALSE;
     }
