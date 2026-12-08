@@ -38,6 +38,7 @@ import com.fearmikey.camera.data.engine.processing.PanoramaFrameAnalyzer
 import com.fearmikey.camera.data.engine.processing.PanoramaSession
 import com.fearmikey.camera.data.engine.processing.PanoramaTooShortException
 import com.fearmikey.camera.data.engine.processing.PortraitSegmenter
+import com.fearmikey.camera.data.engine.processing.ZoomBurstMerger
 import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
@@ -51,6 +52,7 @@ import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.ResolutionMode
 import com.fearmikey.camera.domain.model.UserPreferences
 import com.fearmikey.camera.domain.model.ViewfinderExposure
+import com.fearmikey.camera.domain.model.ZoomBurst
 import com.fearmikey.camera.domain.model.ZoomEnhance
 import com.fearmikey.camera.domain.model.ZoomEnhancePlan
 import kotlinx.coroutines.CoroutineScope
@@ -1831,7 +1833,8 @@ class CameraXProvider(
      * Zoom Enhance: saves [photo] as usual, then hands the shutter back (like Portrait) and
      * saves an upscaled copy (IMG_ENHANCED_, dated 1 ms later so it is the newest item and
      * the thumbnail), one photo at a time behind the next shots. If the enhancement fails the
-     * original is the result. Recycles [photo].
+     * original is the result. Recycles [photo]. [source] is what the network upscales (a
+     * merged burst at its grid size; by default [photo]), always to [photo]'s size.
      */
     private suspend fun enhanceAndSave(
         photo: Bitmap,
@@ -1841,6 +1844,8 @@ class CameraXProvider(
         shutterAt: Long,
         onSuccess: (String) -> Unit,
         onError: (Exception) -> Unit,
+        source: Bitmap = photo,
+        noteSuffix: String = "",
     ) {
         val handOff = pendingEnhancements.incrementAndGet() <= ENHANCE_MAX_PENDING
         // Hold the process until the copy is saved, so leaving the app right away doesn't lose it.
@@ -1850,7 +1855,7 @@ class CameraXProvider(
             if (handOff) withContext(Dispatchers.Main) { captureHandedOffListener?.invoke() }
             val original = mediaSaver.saveJpeg(photo, "IMG", location, takenAt = shutterAt)
             val enhanced = enhanceQueue.withLock {
-                val result = processor.enhanceZoom(photo, plan)
+                val result = processor.enhanceZoom(source, plan, photo.width, photo.height)
                 if (result == null) {
                     Log.w(TAG, "Zoom Enhance failed; keeping the original only")
                     null
@@ -1862,7 +1867,7 @@ class CameraXProvider(
                     )
                     mediaSaver.saveJpeg(
                         result.bitmap, "IMG_ENHANCED", location,
-                        userComment = ZoomEnhancer.captureNote(plan, zoom, result.elapsedMs),
+                        userComment = ZoomEnhancer.captureNote(plan, zoom, result.elapsedMs) + noteSuffix,
                         takenAt = shutterAt + 1,
                     ).also { result.bitmap.recycle() }
                 }
@@ -1875,6 +1880,74 @@ class CameraXProvider(
         } finally {
             pendingEnhancements.decrementAndGet()
             com.fearmikey.camera.BackgroundSaveService.release(appContext)
+        }
+    }
+
+    /** What a Zoom Enhance burst keeps from the shutter press (see [zoomBurstShot]). */
+    class ZoomShot(
+        val prefs: UserPreferences,
+        val zoom: Float,
+        val lensStops: List<Float>,
+        val digitalZoom: Float,
+        val iso: Int?,
+        val location: Location?,
+        val shutterAt: Long,
+    )
+
+    /**
+     * The shot to take as a Zoom Enhance burst (domain/model/ZoomBurst.kt) now, or null when this
+     * Photo shot is a single one. HybridCaptureEngine also checks the pipeline (PHOTO) and passes
+     * [manualControls] (the adjustments panel is open: the burst would ignore its settings). Main thread.
+     */
+    fun zoomBurstShot(manualControls: Boolean): ZoomShot? {
+        val prefs = currentPrefs
+        if (currentMode != CameraMode.PHOTO || !prefs.zoomEnhance || isFrontCamera) return null
+        val stops = currentLensStops()
+        val digital = ZoomEnhance.digitalZoom(zoomRatio, stops)
+        if (!ZoomBurst.applies(prefs, isFrontCamera, com.fearmikey.camera.domain.model.CapturePipeline.PHOTO, digital, manualControls)) return null
+        return ZoomShot(prefs, zoomRatio, stops, digital, previewIso, locationProvider(), System.currentTimeMillis())
+    }
+
+    /** HybridCaptureEngine decides (it knows the pipeline); see [zoomBurstShot]. */
+    override fun plansZoomBurst(): Boolean = false
+
+    /**
+     * Finishes a Zoom Enhance burst that Camera2 shot (the camera is CameraX's again): the
+     * merge at its grid size is what Zoom Enhance upscales, stretched to the photo size it is
+     * saved as the original. Same hand-off, queue and files as a single-photo Zoom Enhance
+     * ([enhanceAndSave]). Owns [merger].
+     */
+    fun finishZoomBurst(merger: ZoomBurstMerger, shot: ZoomShot, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        scope.launch(Dispatchers.Default) {
+            try {
+                val merged = merger.finish() ?: throw Exception("Zoom burst merge failed")
+                val photo = merged.photo
+                val grid = merged.grid
+                val base = ZoomEnhance.plan(
+                    photo.width, photo.height, shot.zoom, shot.lensStops,
+                    shot.prefs.zoomEnhanceDetail, shot.prefs.zoomEnhanceDenoise, shot.iso, deviceSpecs,
+                )
+                if (base == null) {
+                    grid.recycle()
+                    val uri = mediaSaver.saveJpeg(photo, "IMG", shot.location, takenAt = shot.shutterAt)
+                    photo.recycle()
+                    withContext(Dispatchers.Main) {
+                        if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save photo"))
+                    }
+                    return@launch
+                }
+                val plan = ZoomBurst.enhancePlan(
+                    base, photo.width, photo.height, grid.width, ZoomBurst.DETAIL_GAIN,
+                    merged.merged, shot.iso, shot.prefs.zoomEnhanceDenoise,
+                )
+                val note = ", burst ${merged.merged} of ${merged.received} frames"
+                enhanceAndSave(photo, plan, shot.zoom, shot.location, shot.shutterAt, onSuccess, onError, source = grid, noteSuffix = note)
+                grid.recycle()
+            } catch (e: Exception) {
+                Log.e(TAG, "Zoom burst failed", e)
+                merger.release()
+                withContext(Dispatchers.Main) { onError(e) }
+            }
         }
     }
 

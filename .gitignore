@@ -29,3 +29,7 @@ local.properties
 /tools/hdr-harness/build/
 /tools/hdr-harness/out/
 /tools/hdr-harness/brackets/
+# Zoom Enhance burst harness: build output, results and local test photos
+/tools/zoom-burst-harness/build/
+/tools/zoom-burst-harness/out/
+/tools/zoom-burst-harness/photos/

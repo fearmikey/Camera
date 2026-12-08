@@ -35,6 +35,26 @@ object NativeVisionBridge {
     external fun nativeNightFinish(ptr: Long, out: Bitmap, rotationDegrees: Int, minGain: Float, maxGain: Float): Boolean
     external fun nativeNightRelease(ptr: Long)
 
+    // Zoom Enhance burst (ZoomBurst.cpp): multi-frame super-resolution merge of a YUV_420_888
+    // burst onto a gridWidth x gridHeight grid (sensor orientation), every frame center-cropped
+    // by [crop] first. 0 when it can't be created. One thread at a time per pointer.
+    external fun nativeZoomBurstCreate(gridWidth: Int, gridHeight: Int, crop: Float): Long
+    external fun nativeZoomBurstAddFrame(
+        ptr: Long,
+        y: ByteBuffer,
+        u: ByteBuffer,
+        v: ByteBuffer,
+        width: Int,
+        height: Int,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+    ): Boolean
+    // Merged image into [gridOut] (grid size) and [photoOut] (any size, cubic), both turned
+    // upright by rotationDegrees; [counts] gets received, merged, left out.
+    external fun nativeZoomBurstFinish(ptr: Long, rotationDegrees: Int, gridOut: Bitmap, photoOut: Bitmap, counts: IntArray): Boolean
+    external fun nativeZoomBurstRelease(ptr: Long)
+
     // HDR: MTB alignment + Mertens exposure fusion. All inputs and output share one size.
     external fun nativeFuseExposures(inputs: Array<Bitmap>, out: Bitmap): Boolean
 

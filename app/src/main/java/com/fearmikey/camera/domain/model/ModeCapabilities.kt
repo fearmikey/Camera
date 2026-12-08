@@ -28,7 +28,13 @@ enum class CapturePipeline(
     SLOW_MO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
     TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
     /** Astro interval session (CaptureEngine.startAstro): runs until done or stopped, own overlay. */
-    ASTRO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false);
+    ASTRO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
+    /**
+     * A Photo shot that Zoom Enhance takes as a short Camera2 burst (ZoomBurst; chosen at the
+     * shutter by CaptureEngine.plansZoomBurst, never by [ModeCapabilities.pipelineFor]): the
+     * shutter shows the frames' progress, then the merge and upscale finish in the background.
+     */
+    ZOOM_BURST(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = false);
 
     /**
      * The capture keeps the viewfinder visible with a "Hold still" pill, a countdown dial and

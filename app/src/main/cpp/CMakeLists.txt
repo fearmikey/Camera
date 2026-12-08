@@ -17,6 +17,7 @@ add_library(panorama_engine SHARED
         ScanEngine.cpp
         panorama_jni.cpp
         vision_jni.cpp
+        ZoomBurst.cpp
         ZoomEnhanceNet.cpp)
 
 # ONNX Runtime (MIT) runs Portrait's depth network and Zoom Enhance's upscaler. Its Maven

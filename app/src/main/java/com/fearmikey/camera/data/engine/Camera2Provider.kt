@@ -34,6 +34,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import com.fearmikey.camera.data.engine.processing.ImageProcessor
 import com.fearmikey.camera.data.engine.processing.NightStacker
+import com.fearmikey.camera.data.engine.processing.ZoomBurstMerger
 import com.fearmikey.camera.domain.model.CapturePhase
 import com.fearmikey.camera.domain.model.CaptureStage
 import com.fearmikey.camera.data.repository.MediaSaver
@@ -52,6 +53,7 @@ import com.fearmikey.camera.domain.model.ModeCapabilities
 import com.fearmikey.camera.domain.model.NightExposure
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.UserPreferences
+import com.fearmikey.camera.domain.model.ZoomBurst
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
@@ -271,6 +273,10 @@ class Camera2Provider(
         }
         if (pipeline == CapturePipeline.ASTRO) {
             onError(Exception("Astro sessions start with startAstro."))
+            return
+        }
+        if (pipeline == CapturePipeline.ZOOM_BURST) {
+            onError(Exception("Zoom Enhance bursts start with captureZoomBurst."))
             return
         }
         runCapture(onSuccess, onError) { camera, ok, err ->
@@ -1084,6 +1090,153 @@ class Camera2Provider(
         meter.focusDistance?.let {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Zoom Enhance burst
+    // ---------------------------------------------------------------------
+
+    /**
+     * Zoom Enhance's burst (multi-frame super-resolution, see [ZoomBurst]): meters on an
+     * offscreen surface like the stacks, then shoots [ZoomBurst.FRAMES] short YUV frames of the
+     * zoomed crop (stream about the merge grid, [ZoomBurst.plan]) with AE, AF and AWB locked,
+     * ISP noise reduction minimal and sharpening off (the merge sharpens once), and streams them
+     * into a [ZoomBurstMerger] on the camera thread. [onCaptured] gets the merger once every
+     * frame has arrived or been lost, after the camera is closed; the caller finishes the merge
+     * and saves (it owns the merger then). [digitalZoom] is the zoom past the lens stop.
+     */
+    fun captureZoomBurst(digitalZoom: Float, onCaptured: (ZoomBurstMerger) -> Unit, onError: (Exception) -> Unit) {
+        // Set on the camera thread before the first frame; handed over only on success.
+        var merger: ZoomBurstMerger? = null
+        runCapture(
+            onSuccess = {
+                val m = merger
+                if (m != null) onCaptured(m) else onError(Exception("Zoom burst produced no merge"))
+            },
+            onError = { e ->
+                merger?.release()
+                onError(e)
+            },
+        ) { camera, ok, err -> zoomBurst(camera, digitalZoom, { merger = it }, ok, err) }
+    }
+
+    private fun zoomBurst(
+        camera: CameraDevice,
+        digitalZoom: Float,
+        onMerger: (ZoomBurstMerger) -> Unit,
+        onSuccess: (String) -> Unit,
+        onError: (Exception) -> Unit,
+    ) {
+        val chars = characteristics(camera)
+        // The photo is what a 12 MP Camera2 still would be; the stream only needs the crop's detail.
+        val photo = pickSize(chars, ImageFormat.YUV_420_888, MAX_NIGHT_PIXELS)
+        val cameraMaxZoom = chars[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE]?.upper ?: currentZoomRatio
+        val plan = ZoomBurst.plan(photo.width, photo.height, digitalZoom, currentZoomRatio, cameraMaxZoom)
+        val size = pickSize(chars, ImageFormat.YUV_420_888, plan.streamMaxPixels)
+        val merger = ZoomBurstMerger(plan, photo.width, photo.height, outputRotation(chars), photoAspect())
+        if (!merger.isValid) {
+            onError(Exception("Zoom burst: merge not available"))
+            return
+        }
+        onMerger(merger)
+        // Touched only on the background handler thread (session, reader and timer callbacks).
+        var received = 0
+        var dropped = 0
+        var done = false
+        val expected = plan.frames
+        val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
+        val (texture, warmup) = createWarmupSurface(chars)
+        val cleanup = {
+            reader.close()
+            warmup.release()
+            texture.release()
+        }
+        val fail = { e: Exception ->
+            if (!done) {
+                done = true
+                cleanup()
+                onError(e)
+            }
+        }
+        val maybeFinish = finish@{
+            if (done || received + dropped < expected) return@finish
+            done = true
+            cleanup()
+            Log.i(TAG, "Zoom burst: $received frames ($dropped lost) at ${size.width}x${size.height} -> grid ${plan.gridWidth}x${plan.gridHeight}")
+            if (received == 0) onError(Exception("Zoom burst: every frame was lost")) else onSuccess("")
+        }
+        reader.setOnImageAvailableListener({ r ->
+            val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+            if (done) {
+                image.close()
+                return@setOnImageAvailableListener
+            }
+            if (!merger.addFrame(image)) dropped++ else received++ // closes the image
+            reportProgress(PROGRESS_METERED + (STACK_PROGRESS_FRAMES_END - PROGRESS_METERED) * (received + dropped) / expected)
+            maybeFinish()
+        }, backgroundHandler)
+        // runCapture's own timeout closes the camera; this frees the reader too (posted later, runs second).
+        backgroundHandler?.postDelayed({ fail(java.util.concurrent.TimeoutException("Zoom burst timed out")) }, CAPTURE_TIMEOUT_MS)
+
+        try {
+            createSession(
+                camera, listOf(warmup, reader.surface),
+                onConfigured = { session ->
+                    warmUp(camera, session, warmup) { meter ->
+                        reportProgress(PROGRESS_METERED)
+                        try {
+                            val manual = supportsManualSensor(chars) && meter.exposureNs != null && meter.iso != null
+                            val stackPlan = if (manual) {
+                                val expRange = chars[CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE] ?: Range(100_000L, 250_000_000L)
+                                val isoRange = chars[CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE] ?: Range(100, 3200)
+                                val e = ZoomBurst.exposure(
+                                    meter.exposureNs!!, meter.iso!!, ZoomBurst.maxExposureNs(currentZoomRatio, hasOis(chars)),
+                                    isoRange.lower..isoRange.upper, expRange.lower..expRange.upper,
+                                )
+                                StackPlan(e.exposureNs, maxOf(e.exposureNs, minFrameDurationNs(chars, size)), e.iso, meter.boost, 1f, expected)
+                            } else {
+                                null
+                            }
+                            Log.i(
+                                TAG, "Zoom burst: ${currentZoomRatio}x (${digitalZoom}x digital), metered ${meter.exposureNs}ns " +
+                                    "ISO ${meter.iso} -> ${stackPlan?.let { "${it.exposureNs}ns ISO ${it.iso}" } ?: "AE lock"}"
+                            )
+                            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                                addTarget(reader.surface)
+                                applyCommon(this)
+                                set(CaptureRequest.NOISE_REDUCTION_MODE, stackNoiseReduction(chars))
+                                set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                                if (hasOis(chars)) {
+                                    set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                                }
+                                set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                                if (stackPlan != null) applyStackExposure(this, stackPlan, meter) else set(CaptureRequest.CONTROL_AE_LOCK, true)
+                            }.build()
+                            session.captureBurst(List(expected) { request }, object : CameraCaptureSession.CaptureCallback() {
+                                override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
+                                    // A captured image still arrives at the reader; otherwise count it lost.
+                                    if (!f.wasImageCaptured()) {
+                                        dropped++
+                                        maybeFinish()
+                                    }
+                                }
+
+                                override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, target: Surface, frameNumber: Long) {
+                                    if (target != reader.surface) return
+                                    dropped++
+                                    maybeFinish()
+                                }
+                            }, backgroundHandler)
+                        } catch (e: Exception) {
+                            fail(e)
+                        }
+                    }
+                },
+                onFailed = { fail(Exception("Zoom burst session configuration failed")) },
+            )
+        } catch (e: Exception) {
+            fail(e)
         }
     }
 
@@ -2116,6 +2269,8 @@ class Camera2Provider(
 
     // Camera2 captures (Night, HDR, RAW, ...) hold the camera until they are saved.
     override fun setOnCaptureHandedOffListener(listener: () -> Unit) = Unit
+    /** Bursts are routed by HybridCaptureEngine (it calls [captureZoomBurst]). */
+    override fun plansZoomBurst(): Boolean = false
 
     override fun startPanorama(onSuccess: () -> Unit, onError: (Exception) -> Unit) {
         onError(UnsupportedOperationException("Panorama not supported in Camera2Provider"))

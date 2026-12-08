@@ -38,13 +38,17 @@ class ZoomEnhancer(
     private var modelLoaded = false
     private var backendState: BackendState? = null
 
-    /** The enhanced copy of [source] (same size, ARGB_8888), or null when it fails. */
+    /**
+     * The enhanced copy of [source] (ARGB_8888, [outWidth] x [outHeight]: by default the same
+     * size; a merged Zoom Enhance burst is upscaled from its grid to the photo's size), or null
+     * when it fails.
+     */
     @Synchronized
-    fun enhance(source: Bitmap, plan: ZoomEnhancePlan): Result? {
+    fun enhance(source: Bitmap, plan: ZoomEnhancePlan, outWidth: Int = source.width, outHeight: Int = source.height): Result? {
         if (!prepare()) return null
         val input = if (source.config == Bitmap.Config.ARGB_8888) source else source.copy(Bitmap.Config.ARGB_8888, false)
         val out = try {
-            Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
         } catch (e: OutOfMemoryError) {
             Log.e(TAG, "No memory for the enhanced photo", e)
             if (input !== source) input.recycle()

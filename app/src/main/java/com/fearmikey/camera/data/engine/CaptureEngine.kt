@@ -181,6 +181,13 @@ interface CaptureEngine {
     fun setOnCaptureHandedOffListener(listener: () -> Unit)
 
     /**
+     * The next Photo shot is taken as a Zoom Enhance burst (CapturePipeline.ZOOM_BURST, see
+     * domain/model/ZoomBurst.kt): Zoom Enhance is on and the zoom is far enough past a lens. The
+     * ViewModel asks at the shutter, so the capture counts as a Camera2 one while it runs.
+     */
+    fun plansZoomBurst(): Boolean
+
+    /**
      * What Astro mode can do on the current lens (manual sensor, real exposure range, RAW,
      * exact Kelvin), or null when unknown. Reads camera characteristics: call off the main thread.
      */
