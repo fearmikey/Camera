@@ -50,6 +50,7 @@ class ImageProcessor(
     private val gpuProcessor: GpuImageProcessor = GpuImageProcessor(),
     private val zoomEnhancer: ZoomEnhancer = ZoomEnhancer(
         loadModel = { readAssetDirect(context, ZoomEnhancer.MODEL_ASSET) },
+        backendStore = ZoomEnhancer.preferencesStore(context),
     ),
 ) {
 

@@ -6,7 +6,12 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.fearmikey.camera.BuildConfig
+import com.fearmikey.camera.domain.model.BackendProbe
+import com.fearmikey.camera.domain.model.BackendState
 import com.fearmikey.camera.domain.model.DeviceSpecs
+import com.fearmikey.camera.domain.model.ZoomEnhanceBackend
+import com.fearmikey.camera.domain.model.ZoomEnhanceBackends
 import com.fearmikey.camera.domain.model.ZoomEnhancePlan
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -17,13 +22,21 @@ import java.util.Locale
  * in `ZoomEnhanceNet.cpp`). When and how much is decided by
  * [com.fearmikey.camera.domain.model.ZoomEnhance.plan].
  *
+ * Where the network runs (CPU, GPU, NNAPI, XNNPACK) is measured on the phone by the first
+ * enhanced photo and remembered per Android build and app version ([ZoomEnhanceBackends]).
+ *
  * @param loadModel Returns the content of [MODEL_ASSET] in a direct buffer. Called once, by
  *   the first enhanced photo.
+ * @param backendStore Where the backend choice is kept; null = always the CPU.
  */
-class ZoomEnhancer(private val loadModel: () -> ByteBuffer) {
+class ZoomEnhancer(
+    private val loadModel: () -> ByteBuffer,
+    private val backendStore: BackendStore? = null,
+) {
 
     private var modelTried = false
     private var modelLoaded = false
+    private var backendState: BackendState? = null
 
     /** The enhanced copy of [source] (same size, ARGB_8888), or null when it fails. */
     @Synchronized
@@ -38,8 +51,12 @@ class ZoomEnhancer(private val loadModel: () -> ByteBuffer) {
             return null
         }
         val started = SystemClock.elapsedRealtime()
+        val backend = backendState?.chosen ?: ZoomEnhanceBackend.CPU
+        // A hardware backend's driver can take the whole app down: mark the run first.
+        if (backend != ZoomEnhanceBackend.CPU) saveBackendState(backendState?.copy(pending = backend))
         val ok = NativeVisionBridge.nativeZoomEnhance(input, plan.inputWidth, plan.inputHeight, plan.denoise, out)
         val elapsed = SystemClock.elapsedRealtime() - started
+        if (backend != ZoomEnhanceBackend.CPU) afterHardwareRun(backend)
         if (input !== source) input.recycle()
         if (!ok) {
             out.recycle()
@@ -59,7 +76,56 @@ class ZoomEnhancer(private val loadModel: () -> ByteBuffer) {
             Log.e(TAG, "Zoom Enhance model unavailable", e)
             false
         }
+        if (modelLoaded) selectBackend()
         return modelLoaded
+    }
+
+    /** Picks the backend: the saved choice, or probes each candidate once against the CPU. */
+    private fun selectBackend() {
+        val store = backendStore ?: return
+        var state = ZoomEnhanceBackends.resume(ZoomEnhanceBackends.decode(store.load()), store.key)
+        val candidates = ZoomEnhanceBackends.toProbe(state)
+        if (candidates.isNotEmpty()) {
+            val probes = mutableListOf<BackendProbe>()
+            for (backend in candidates) {
+                saveBackendState(state.copy(pending = backend))
+                val r = NativeVisionBridge.nativeZoomEnhanceProbe(backend.id)
+                val probe = BackendProbe(backend, r[0] > 0f, r[1].toDouble(), r[2].toDouble(), r[3], r[4])
+                probes += probe
+                Log.i(TAG, "Probe ${backend.label}: $probe, accepted ${ZoomEnhanceBackends.accepts(probe)}")
+            }
+            state = state.copy(chosen = ZoomEnhanceBackends.choose(probes), pending = null)
+        }
+        saveBackendState(state)
+        val chosen = state.chosen ?: ZoomEnhanceBackend.CPU
+        NativeVisionBridge.nativeZoomEnhanceSetBackend(chosen.id)
+        Log.i(TAG, "Zoom Enhance runs on ${chosen.label} (excluded: ${state.excluded.joinToString { it.label }})")
+    }
+
+    private fun afterHardwareRun(backend: ZoomEnhanceBackend) {
+        val state = backendState ?: return
+        val run = NativeVisionBridge.nativeZoomEnhanceLastRun()
+        if (run.size >= 2 && run[1] != 0) {
+            Log.w(TAG, "${backend.label} failed; Zoom Enhance uses the CPU from now on")
+            NativeVisionBridge.nativeZoomEnhanceSetBackend(ZoomEnhanceBackend.CPU.id)
+            saveBackendState(ZoomEnhanceBackends.failed(state, backend))
+        } else {
+            saveBackendState(state.copy(pending = null))
+        }
+    }
+
+    private fun saveBackendState(state: BackendState?) {
+        state ?: return
+        backendState = state
+        backendStore?.save(ZoomEnhanceBackends.encode(state))
+    }
+
+    /** Keeps [ZoomEnhanceBackends]' state; [key] identifies the build it was measured on. */
+    interface BackendStore {
+        val key: String
+        fun load(): String?
+        /** Must reach storage before returning: it marks a native run that may crash the app. */
+        fun save(value: String)
     }
 
     companion object {
@@ -72,6 +138,20 @@ class ZoomEnhancer(private val loadModel: () -> ByteBuffer) {
             "Zoom Enhance: Real-ESRGAN general x4v3, %.1fx (%.1fx digital), input %dx%d, denoise %.2f, detail %s, %d ms",
             zoomRatio, plan.digitalZoom, plan.inputWidth, plan.inputHeight, plan.denoise, plan.detail.name, elapsedMs,
         )
+
+        /** The backend choice in the app's preferences, measured again after an OS or app update. */
+        fun preferencesStore(context: Context): BackendStore {
+            val prefs = context.getSharedPreferences("zoom_enhance", Context.MODE_PRIVATE)
+            return object : BackendStore {
+                override val key = "${Build.FINGERPRINT}:${BuildConfig.VERSION_CODE}"
+                override fun load(): String? = prefs.getString(BACKEND_KEY, null)
+                override fun save(value: String) {
+                    if (!prefs.edit().putString(BACKEND_KEY, value).commit()) Log.w(TAG, "Backend state not saved")
+                }
+            }
+        }
+
+        private const val BACKEND_KEY = "backend_state"
 
         /** What [com.fearmikey.camera.domain.model.ZoomEnhance.autoDetail] decides on. */
         fun deviceSpecs(context: Context): DeviceSpecs {

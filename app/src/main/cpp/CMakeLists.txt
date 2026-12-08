@@ -9,6 +9,7 @@ find_package(OpenCV REQUIRED CONFIG)
 add_library(panorama_engine SHARED
         HdrFusion.cpp
         NightMerge.cpp
+        OnnxPin.cpp
         PanoramaEngine.cpp
         PortraitDepthNet.cpp
         PortraitEngine.cpp
