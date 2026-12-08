@@ -554,6 +554,7 @@ fun CameraScreen(
                             frameFlow = viewModel.documentFrame,
                             previewView = previewView,
                             modifier = Modifier.fillMaxSize(),
+                            showHint = uiState.backgroundTaskMessage == null,
                         )
                     }
                     if (uiState.currentMode == CameraMode.PHOTO && uiState.userPreferences.scanQrCodes) {

@@ -76,6 +76,8 @@ fun DocumentOverlay(
     frameFlow: StateFlow<DocumentFrame>,
     previewView: PreviewView?,
     modifier: Modifier = Modifier,
+    /** False while the top message pill is showing, which sits in the same place. */
+    showHint: Boolean = true,
 ) {
     val frame by frameFlow.collectAsState()
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
@@ -91,12 +93,12 @@ fun DocumentOverlay(
 
     // "No document" only after a moment, so the hint doesn't flicker while moving.
     val hasDocument = points != null
-    var showHint by remember { mutableStateOf(false) }
+    var noDocumentHint by remember { mutableStateOf(false) }
     LaunchedEffect(hasDocument) {
-        showHint = false
+        noDocumentHint = false
         if (!hasDocument) {
             delay(1200)
-            showHint = true
+            noDocumentHint = true
         }
     }
 
@@ -114,9 +116,10 @@ fun DocumentOverlay(
                 points.forEach { drawCircle(Color.White, radius = 5.dp.toPx(), center = it) }
             }
         }
+        // At the top of the viewfinder (as Panorama's hint): the zoom row sits at the bottom.
         ScanHint(
-            text = if (showHint) "Point at a document" else null,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+            text = if (noDocumentHint && showHint) "Point at a document" else null,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 24.dp),
         )
     }
 }
