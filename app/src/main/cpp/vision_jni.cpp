@@ -14,6 +14,7 @@
 #include <opencv2/photo.hpp>
 #include <opencv2/objdetect.hpp>
 
+#include "HdrFusion.hpp"
 #include "NightMerge.hpp"
 #include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
@@ -800,30 +801,6 @@ double millisSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-/**
- * HDR: aligns every frame to the middle exposure with whole-pixel MTB shifts, in place, keeping
- * the full size: edges a shift uncovers repeat their border pixels instead of being cropped away.
- * (AlignMTB with cut = true cropped the frames by the shift, so with any hand movement the fused
- * image came out a pixel or two smaller than the output bitmap and the fusion failed.)
- */
-void alignToMiddle(std::vector<cv::Mat>& rgb8) {
-    const size_t ref = rgb8.size() / 2;
-    cv::Mat refGray;
-    cv::cvtColor(rgb8[ref], refGray, cv::COLOR_RGB2GRAY);
-    cv::Ptr<cv::AlignMTB> mtb = cv::createAlignMTB(6, 4, false);
-    for (size_t i = 0; i < rgb8.size(); ++i) {
-        if (i == ref) continue;
-        cv::Mat gray;
-        cv::cvtColor(rgb8[i], gray, cv::COLOR_RGB2GRAY);
-        const cv::Point shift = mtb->calculateShift(refGray, gray);
-        if (shift == cv::Point(0, 0)) continue;
-        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, shift.x, 0, 1, shift.y);
-        cv::Mat moved;
-        cv::warpAffine(rgb8[i], moved, m, rgb8[i].size(), cv::INTER_NEAREST, cv::BORDER_REPLICATE);
-        rgb8[i] = moved;
-    }
-}
-
 }  // namespace
 
 extern "C" {
@@ -952,7 +929,7 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeNightR
 }
 
 // ===========================================================================
-// HDR: MTB alignment + Mertens exposure fusion
+// HDR: MTB alignment + fast Mertens exposure fusion (HdrFusion.cpp)
 // ===========================================================================
 
 JNIEXPORT jboolean JNICALL
@@ -993,12 +970,15 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFuseEx
         }
         LOGI("HDR fusion: %d frames of %dx%d", static_cast<int>(count), frames[0].cols, frames[0].rows);
 
-        // Whole-pixel alignment to the middle exposure that keeps the full size.
-        alignToMiddle(frames);
-
-        cv::Mat fused;
-        cv::createMergeMertens(1.0f, 1.0f, 1.0f)->process(frames, fused);
+        // Whole-pixel alignment to the middle exposure that keeps the full size, then Mertens
+        // on quarter-size frames plus full-resolution detail (several times faster than
+        // Mertens at full size and far less memory, same look: tools/hdr-harness).
+        const auto start = std::chrono::steady_clock::now();
+        hdr::alignToMiddle(frames);
+        const double alignMs = millisSince(start);
+        cv::Mat fused = hdr::fuseFast(frames);
         frames.clear();
+        LOGI("HDR fusion: aligned in %.0f ms, fused in %.0f ms", alignMs, millisSince(start) - alignMs);
 
         cv::Mat rgb8;
         fused.convertTo(rgb8, CV_8UC3, 255.0);

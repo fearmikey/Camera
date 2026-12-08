@@ -21,3 +21,7 @@ local.properties
 /tools/portrait-harness/build/
 /tools/portrait-harness/out/
 /tools/portrait-harness/photos/
+# HDR host harness: build output, results and local test brackets
+/tools/hdr-harness/build/
+/tools/hdr-harness/out/
+/tools/hdr-harness/brackets/
