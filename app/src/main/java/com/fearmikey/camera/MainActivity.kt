@@ -141,6 +141,7 @@ import com.fearmikey.camera.domain.model.AspectRatio as DomainAspectRatio
 import com.fearmikey.camera.data.repository.MediaRepository
 import com.fearmikey.camera.data.repository.UserPreferencesRepository
 import com.fearmikey.camera.ui.settings.SettingsSheet
+import com.fearmikey.camera.domain.model.ViewfinderWatchdog
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.math.abs
@@ -470,6 +471,13 @@ fun CameraScreen(
                 modifier = Modifier.fillMaxSize(),
                 onViewfinderBottom = { viewfinderBottom = it },
                 onViewfinderAspect = { viewModel.onViewfinderAspect(it) },
+                camera2HoldsCamera = ViewfinderWatchdog.camera2HoldsCamera(
+                    processing = uiState.isProcessing,
+                    pipelineUsesCamera2 = uiState.capturePipeline?.usesCamera2 == true,
+                    recording = uiState.isRecording,
+                    camera2VideoMode = CameraModes.isCamera2Video(uiState.currentMode),
+                ),
+                onViewfinderStalled = { viewModel.restartViewfinder() },
                 aspectRatio = uiState.userPreferences.aspectRatio,
                 // The flow's value, not the Compose state: it is current even between frames, so
                 // several pinch events in one frame each build on the previous one.
@@ -1068,6 +1076,10 @@ fun CameraPreview(
     onViewfinderBottom: (Float) -> Unit = {},
     /** Visible viewfinder width / height, so photos can be cropped to what it shows. */
     onViewfinderAspect: (Float) -> Unit = {},
+    /** A Camera2 capture or recording has the camera, so CameraX isn't streaming (ViewfinderWatchdog). */
+    camera2HoldsCamera: Boolean = false,
+    /** The viewfinder stayed black while CameraX should be streaming: restart the camera. */
+    onViewfinderStalled: () -> Unit = {},
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -1111,6 +1123,37 @@ fun CameraPreview(
         } else {
             heldAlpha.animateTo(0f, tween(durationMillis = 280, easing = FastOutSlowInEasing))
             heldFrame = null
+        }
+    }
+
+    // Back from the gallery the viewfinder could stay black until the camera was closed and
+    // opened again: do that here when nothing has streamed for a while although it should.
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
+    val watchdogExpected = ViewfinderWatchdog.cameraXExpected(
+        resumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED),
+        camera2HoldsCamera = camera2HoldsCamera,
+    )
+    var watchdogRestarts by remember { mutableIntStateOf(0) }
+    val latestOnStalled by rememberUpdatedState(onViewfinderStalled)
+    LaunchedEffect(streaming, watchdogExpected, watchdogRestarts) {
+        if (streaming) {
+            watchdogRestarts = 0
+            return@LaunchedEffect
+        }
+        if (!watchdogExpected) return@LaunchedEffect
+        delay(ViewfinderWatchdog.STALL_MS.milliseconds)
+        // A long frame can hold up the stream-state update while this timer runs out (seen on the
+        // emulator): let what is already queued for the main thread run before deciding.
+        previewViewRef?.let { view ->
+            kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                val resume = Runnable { cont.resume(Unit) {} }
+                view.post(resume)
+                cont.invokeOnCancellation { view.removeCallbacks(resume) }
+            }
+        }
+        if (ViewfinderWatchdog.shouldRestart(streaming, watchdogExpected, ViewfinderWatchdog.STALL_MS, watchdogRestarts)) {
+            watchdogRestarts++
+            latestOnStalled()
         }
     }
 
@@ -1191,6 +1234,13 @@ fun CameraPreview(
                 modifier = Modifier.fillMaxSize(),
                 factory = { context ->
                     PreviewView(context).apply {
+                        // TextureView instead of SurfaceView: a SurfaceView's surface is destroyed
+                        // whenever the app leaves the screen (the gallery), so every return began
+                        // with a session on a closed surface and a second reconfiguration, and the
+                        // frame held over the gap was a blank copy of the new surface. A
+                        // TextureView's surface lives as long as the view, so the camera reopens
+                        // onto the same one and the held frame is the last real picture.
+                        this.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                         this.scaleType = PreviewView.ScaleType.FILL_CENTER
                         previewViewRef = this
                         // PreviewView's factory takes view pixels (and handles crop/rotation);
