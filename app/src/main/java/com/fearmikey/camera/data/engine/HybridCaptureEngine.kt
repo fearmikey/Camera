@@ -152,8 +152,14 @@ class HybridCaptureEngine(
         if (astroActive) camera2Provider.stopAstro()
     }
 
+    override fun getRearLenses(): List<com.fearmikey.camera.domain.model.RearLens> = camera2Provider.getRearLenses()
+
+    override val videoNeedsCamera2: Boolean get() = cameraXProvider.videoNeedsCamera2
+
     override fun startSlowMoVideo(onSuccess: () -> Unit, onError: (Exception) -> Unit) {
-        if (!com.fearmikey.camera.domain.model.CameraModes.isCamera2Video(currentMode)) {
+        // Plain video also records through Camera2 on a lens CameraX has no recorder profiles for.
+        val lensVideo = currentMode == CameraMode.VIDEO && cameraXProvider.videoNeedsCamera2
+        if (!com.fearmikey.camera.domain.model.CameraModes.isCamera2Video(currentMode) && !lensVideo) {
             cameraXProvider.startSlowMoVideo(onSuccess, onError)
             return
         }

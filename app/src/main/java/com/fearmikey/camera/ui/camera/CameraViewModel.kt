@@ -286,12 +286,27 @@ class CameraViewModel(
     private fun onCameraReady() {
         val capabilities = captureEngine.getCapabilities()
         _uiState.update {
-            val withCaps = it.copy(capabilities = capabilities)
+            val withCaps = it.copy(capabilities = capabilities, videoViaCamera2 = captureEngine.videoNeedsCamera2)
             withCaps.copy(
                 zoomPresets = zoomPolicy(withCaps).presets,
                 zoomLabelScale = capabilities?.zoomLabelScale ?: 1f,
             )
         }
+        val ready = _uiState.value
+        if (capabilities != null && !ready.isFrontCamera && ready.rearLensId == null) {
+            // The default back camera's zoom range and presets: the lens row keeps showing them
+            // while another lens is open.
+            mainRearCapabilities = capabilities
+            if (!rearLensesScanned) {
+                rearLensesScanned = true
+                viewModelScope.launch {
+                    val lenses = withContext(Dispatchers.Default) { captureEngine.getRearLenses() }
+                    _uiState.update { it.copy(rearLenses = lenses) }
+                    refreshLensRow()
+                }
+            }
+        }
+        refreshLensRow()
         // Off the main thread: the first lookup per camera reads every camera's characteristics.
         viewModelScope.launch {
             val slowMotionRates = withContext(Dispatchers.Default) { captureEngine.getSlowMotionFrameRates() }
@@ -307,7 +322,10 @@ class CameraViewModel(
         }
         if (pendingDefaultZoom && capabilities != null) {
             pendingDefaultZoom = false
-            applyZoom(zoomPolicy().defaultRatio)
+            // A lens-row button may ask for a zoom on the camera it just opened (main lens "2x").
+            val requested = pendingLensZoom
+            pendingLensZoom = null
+            applyZoom(requested ?: zoomPolicy().defaultRatio)
         }
         if (quickTakePending) {
             quickTakePending = false
@@ -498,12 +516,8 @@ class CameraViewModel(
         currentLifecycleOwner = lifecycleOwner
         currentSurfaceProvider = surfaceProvider
         
-        val selector = if (_uiState.value.isFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
-        
+        val selector = selectorFor(_uiState.value.isFrontCamera)
+
         currentMeteringPointProvider = meteringPointProvider
         // Capabilities are refreshed in onCameraReady() once binding completes.
         captureEngine.bindToLifecycle(lifecycleOwner, surfaceProvider, selector, meteringPointProvider)
@@ -541,12 +555,88 @@ class CameraViewModel(
         val surfaceProvider = currentSurfaceProvider
         
         if ((lifecycleOwner != null) && (surfaceProvider != null)) {
-            val selector = if (nextIsFront) {
-                CameraSelector.DEFAULT_FRONT_CAMERA
-            } else {
-                CameraSelector.DEFAULT_BACK_CAMERA
-            }
-            captureEngine.bindToLifecycle(lifecycleOwner, surfaceProvider, selector, currentMeteringPointProvider)
+            captureEngine.bindToLifecycle(lifecycleOwner, surfaceProvider, selectorFor(nextIsFront), currentMeteringPointProvider)
+        }
+        refreshLensRow()
+    }
+
+    // ---------------------------------------------------------------------
+    // Lens switching (issue #19): rear lenses outside the default camera
+    // ---------------------------------------------------------------------
+
+    /** The default back camera's capabilities (its presets stay in the lens row on other lenses). */
+    private var mainRearCapabilities: com.fearmikey.camera.domain.model.CameraHardwareCapabilities? = null
+    private var rearLensesScanned = false
+    /** Zoom to apply once the camera chosen in the lens row has opened (instead of the default). */
+    private var pendingLensZoom: Float? = null
+
+    /** Front camera, the chosen extra rear lens, or the default back camera. */
+    private fun selectorFor(front: Boolean): CameraSelector {
+        if (front) return CameraSelector.DEFAULT_FRONT_CAMERA
+        val state = _uiState.value
+        val lens = state.rearLenses.firstOrNull { it.id == state.rearLensId }
+        return lens?.let { com.fearmikey.camera.data.engine.LensSelectors.forId(it.id, it.zoom) }
+            ?: CameraSelector.DEFAULT_BACK_CAMERA
+    }
+
+    /** Panorama stitching and Portrait's zoom policy assume the default camera's main lens. */
+    private fun modeUsesMainLens(mode: CameraMode) = mode == CameraMode.PANORAMA || mode == CameraMode.PORTRAIT
+
+    /**
+     * Recomputes [CameraUiState.lensRow]: the extra lenses plus the default camera's presets for
+     * the current mode, on the rear camera, outside Panorama and Portrait; empty otherwise (the
+     * plain zoom presets show, as on phones where the default camera reaches every lens).
+     */
+    private fun refreshLensRow() {
+        val state = _uiState.value
+        val main = mainRearCapabilities
+        val row = if (state.rearLenses.isEmpty() || state.isFrontCamera || main == null || modeUsesMainLens(state.currentMode)) {
+            emptyList()
+        } else {
+            val policy = ZoomPolicy.forMode(
+                mode = state.currentMode,
+                isFront = false,
+                minZoom = main.zoomRange.lower,
+                maxZoom = main.zoomRange.upper,
+                lensPresets = main.zoomPresets,
+                labelScale = main.zoomLabelScale,
+            )
+            com.fearmikey.camera.domain.model.LensRow.entries(state.rearLenses, policy.presets, main.zoomLabelScale)
+        }
+        if (row != state.lensRow) _uiState.update { it.copy(lensRow = row) }
+    }
+
+    /**
+     * A lens-row button: [entry] on the open camera glides to its zoom; on another camera the
+     * camera switches (CameraX rebinds, so the viewfinder blinks like a camera flip) and opens
+     * at that zoom.
+     */
+    fun selectLensEntry(entry: com.fearmikey.camera.domain.model.LensRow.Entry) {
+        val state = _uiState.value
+        if (entry.lensId == state.rearLensId) {
+            animateZoomTo(entry.ratio)
+            return
+        }
+        selectRearLens(entry.lensId, entry.ratio)
+    }
+
+    /** Switches photo and video to rear lens [lensId] (null = the default camera) at [zoom], or its starting zoom. */
+    private fun selectRearLens(lensId: String?, zoom: Float? = null) {
+        val state = _uiState.value
+        if (state.isFrontCamera || state.isRecording || state.isProcessing || state.isPanoramaCapturing) return
+        if (lensId == state.rearLensId) return
+        if (lensId != null && state.rearLenses.none { it.id == lensId }) return
+        zoomJob?.cancel()
+        zoomJob = null
+        _uiState.update { it.copy(rearLensId = lensId, capabilities = null, videoViaCamera2 = false) }
+        _zoomState.value = ZoomUiState()
+        pendingDefaultZoom = true
+        pendingLensZoom = zoom
+        releaseFocus()
+        val owner = currentLifecycleOwner
+        val surface = currentSurfaceProvider
+        if (owner != null && surface != null) {
+            captureEngine.bindToLifecycle(owner, surface, selectorFor(false), currentMeteringPointProvider)
         }
     }
 
@@ -598,9 +688,11 @@ class CameraViewModel(
         }
         _panoramaProgress.value = null
         captureEngine.setMode(nextMode)
+        if (modeUsesMainLens(nextMode)) selectRearLens(null)
         onModeZoomChanged(state.currentMode)
         resetPerModeState()
         enforceModeCapabilities()
+        refreshLensRow()
     }
 
     fun setMode(mode: CameraMode) {
@@ -614,10 +706,12 @@ class CameraViewModel(
         _uiState.update { it.copy(currentMode = mode, lowLightSuggested = false, scannedCodes = emptyList()) }
         _panoramaProgress.value = null
         captureEngine.setMode(mode)
+        if (modeUsesMainLens(mode)) selectRearLens(null)
         onModeZoomChanged(previous)
         resetPerModeState()
         enforceModeCapabilities()
         showSlowMotionHint()
+        refreshLensRow()
     }
 
     /**
@@ -1473,7 +1567,7 @@ class CameraViewModel(
         val state = _uiState.value
         // While a Camera2 capture or recording has the camera, the viewfinder can't focus.
         val camera2Busy = (state.isProcessing && state.capturePipeline?.usesCamera2 == true) ||
-            (state.isRecording && CameraModes.isCamera2Video(state.currentMode))
+            state.isCamera2Recording
         if (camera2Busy) return
 
         val request = ++focusSeq

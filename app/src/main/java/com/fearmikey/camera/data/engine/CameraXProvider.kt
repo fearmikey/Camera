@@ -455,7 +455,12 @@ class CameraXProvider(
                 .also { it.setAnalyzer(analysisExecutor, analyzer) }
         }
 
-        videoCapture = if (spec.video) {
+        // A lens outside the default camera may have no recorder profiles (CamcorderProfile), so
+        // CameraX can't record from it and binding VideoCapture would fail the whole session.
+        // Then the preview binds without it and HybridCaptureEngine records through Camera2.
+        lensVideoViaCamera2 = spec.video && LensSelectors.idOf(cameraSelector) != null &&
+            !lensHasRecorderQualities(provider, cameraSelector)
+        videoCapture = if (spec.video && !lensVideoViaCamera2) {
             val qualitySelector = when (spec.videoResolution) {
                 com.fearmikey.camera.domain.model.VideoResolution.RES_4K ->
                     QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityThan(Quality.UHD))
@@ -537,6 +542,30 @@ class CameraXProvider(
         }
         if (hadFocusHold) focusReleasedListener?.invoke()
     }
+
+    /** Video on the bound lens goes through Camera2 (no CameraX recorder qualities). Main thread. */
+    @Volatile private var lensVideoViaCamera2 = false
+    override val videoNeedsCamera2: Boolean get() = lensVideoViaCamera2
+
+    /** Recorder qualities per lens id (asked on every video bind; never changes). */
+    private val recorderQualityCache = HashMap<String, Boolean>()
+
+    @Suppress("DEPRECATION")
+    private fun lensHasRecorderQualities(provider: ProcessCameraProvider, selector: CameraSelector): Boolean {
+        val id = LensSelectors.idOf(selector) ?: return true
+        return recorderQualityCache.getOrPut(id) {
+            try {
+                val info = selector.filter(provider.availableCameraInfos).firstOrNull()
+                info != null && QualitySelector.getSupportedQualities(info).isNotEmpty()
+            } catch (e: Exception) {
+                Log.w(TAG, "Couldn't query recorder qualities", e)
+                false
+            }.also { Log.i(TAG, "Lens $id: CameraX recording ${if (it) "available" else "unavailable, using Camera2"}") }
+        }
+    }
+
+    // The lens scan reads Camera2 characteristics (Camera2Provider; HybridCaptureEngine asks it).
+    override fun getRearLenses(): List<com.fearmikey.camera.domain.model.RearLens> = emptyList()
 
     /** Macro AF and Portrait face-priority 3A via Camera2 interop (build-time options). */
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
@@ -1004,7 +1033,12 @@ class CameraXProvider(
 
         // Presets follow the physical lenses (e.g. .5/1/2/5 on a Pixel Pro; no 10x stop).
         // Wide selfie cameras label their full view ".7x" (labelScale 0.7) and add a "1x" crop.
-        val (presets, labelScale) = zoomPresetCache.getOrPut(c2.cameraId) {
+        // A rear lens outside the default camera (LensSelectors): its full view reads as its
+        // field of view next to the main lens ("0.6x"), with 2x of it as the second stop.
+        val lensScale = LensSelectors.labelScaleOf(lastCameraSelector)?.takeIf { !isFront }
+        val (presets, labelScale) = if (lensScale != null) {
+            listOf(minZoom, 2f * minZoom).filter { it <= maxZoom + 0.01f } to lensScale
+        } else zoomPresetCache.getOrPut(c2.cameraId) {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
             val scale = ZoomPresets.labelScale(manager, c2.cameraId, isFront)
             ZoomPresets.compute(manager, c2.cameraId, minZoom, maxZoom, isFront, scale) to scale
@@ -1184,8 +1218,9 @@ class CameraXProvider(
             } else {
                 android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
             }
-            manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
-                .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing }
+            (LensSelectors.idOf(selector)?.let { manager.getCameraCharacteristics(it) }
+                ?: manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
+                    .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing })
                 ?.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
                 ?.contains(android.hardware.camera2.CameraMetadata.CONTROL_SCENE_MODE_FACE_PRIORITY) == true
         } catch (e: Exception) {
@@ -1258,8 +1293,9 @@ class CameraXProvider(
         } else {
             android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
         }
-        manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
-            .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing }
+        (LensSelectors.idOf(selector)?.let { manager.getCameraCharacteristics(it) }
+            ?: manager.cameraIdList.map { manager.getCameraCharacteristics(it) }
+                .firstOrNull { it[android.hardware.camera2.CameraCharacteristics.LENS_FACING] == facing })
             ?.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.any { it.lower == fps && it.upper == fps } == true
     } catch (e: Exception) {

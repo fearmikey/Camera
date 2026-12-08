@@ -19,6 +19,7 @@ import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.UserPreferences
 import com.fearmikey.camera.domain.model.FlashMode
 import com.fearmikey.camera.domain.model.PanoramaProgress
+import com.fearmikey.camera.domain.model.RearLens
 
 /**
  * Maps a normalized (0..1) viewfinder position to a metering point whose `size` is a fraction
@@ -196,6 +197,21 @@ interface CaptureEngine {
 
     /** Ends the running Astro session (keeps the frames already taken). */
     fun stopAstro() = Unit
+
+    /**
+     * Rear lenses photo and video can switch to besides the default back camera, because it
+     * can't reach them by zooming (LensCatalog / LensRow.extraLenses); empty on most phones.
+     * Bind one with LensSelectors.forId. Reads camera characteristics: call off the main thread.
+     */
+    fun getRearLenses(): List<RearLens>
+
+    /**
+     * Video on the bound lens records through Camera2, because CameraX has no recorder
+     * qualities (CamcorderProfile) for it: the UI shows the Camera2 recording preview while
+     * recording, and zoom, snapshots and the CameraX-only video options don't apply. Known once
+     * the camera is ready.
+     */
+    val videoNeedsCamera2: Boolean
 
     fun unbind()
 }

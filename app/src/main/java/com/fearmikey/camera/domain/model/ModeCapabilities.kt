@@ -114,6 +114,9 @@ data class ModeCapabilities(
         /**
          * @param sceneIsDark the low-light monitor's state (drives Auto Night).
          * @param manualExposure manual ISO or shutter is active; Auto Night then stays out of the way.
+         * @param videoViaCamera2 the bound lens has no CameraX recorder profiles, so Video records
+         *   through Camera2 (CaptureEngine.videoNeedsCamera2): fixed zoom, no snapshots, and only
+         *   exposure compensation among the adjustments, as in Time lapse.
          */
         fun forMode(
             mode: CameraMode,
@@ -121,8 +124,10 @@ data class ModeCapabilities(
             prefs: UserPreferences,
             sceneIsDark: Boolean = false,
             manualExposure: Boolean = false,
+            videoViaCamera2: Boolean = false,
         ): ModeCapabilities {
             val rear = !isFrontCamera
+            val camera2Recording = CameraModes.isCamera2Video(mode) || (mode == CameraMode.VIDEO && videoViaCamera2)
             val pipeline = pipelineFor(mode, isFrontCamera, prefs, sceneIsDark, manualExposure)
             // Static routing (ignores the live scene) so controls don't flicker as light changes.
             val staticPipeline = pipelineFor(mode, isFrontCamera, prefs, sceneIsDark = false, manualExposure)
@@ -156,12 +161,12 @@ data class ModeCapabilities(
                 showsMacro = rear && (mode == CameraMode.PHOTO || mode == CameraMode.PORTRAIT),
                 supportsTimer = !CameraModes.isVideo(mode) && mode != CameraMode.PANORAMA,
                 supportsQuickTake = mode == CameraMode.PHOTO || mode == CameraMode.PORTRAIT || mode == CameraMode.VIDEO,
-                supportsVideoSnapshot = mode == CameraMode.VIDEO,
-                supportsManualControls = staticPipeline in MANUAL_PIPELINES,
+                supportsVideoSnapshot = mode == CameraMode.VIDEO && !camera2Recording,
+                supportsManualControls = staticPipeline in MANUAL_PIPELINES && !camera2Recording,
                 offersAdjustments = staticPipeline in MANUAL_PIPELINES ||
                     staticPipeline == CapturePipeline.SLOW_MO || staticPipeline == CapturePipeline.TIME_LAPSE,
                 supportsSlowMotionSpeed = mode == CameraMode.SLOW_MO,
-                supportsZoomWhileRecording = !CameraModes.isCamera2Video(mode),
+                supportsZoomWhileRecording = !camera2Recording,
                 showsZoomEnhance = mode == CameraMode.PHOTO && rear,
                 zoomEnhanceApplies = mode == CameraMode.PHOTO && rear && staticPipeline == CapturePipeline.PHOTO &&
                     prefs.resolution == ResolutionMode.MP_12,

@@ -6,7 +6,10 @@ import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CapturePhase
 import com.fearmikey.camera.domain.model.CapturePipeline
 import com.fearmikey.camera.domain.model.CaptureStage
+import com.fearmikey.camera.domain.model.CameraModes
+import com.fearmikey.camera.domain.model.LensRow
 import com.fearmikey.camera.domain.model.ModeCapabilities
+import com.fearmikey.camera.domain.model.RearLens
 import com.fearmikey.camera.domain.model.ProConfig
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.UserPreferences
@@ -122,6 +125,14 @@ data class CameraUiState(
     val astroSession: com.fearmikey.camera.domain.model.AstroSessionState? = null,
     /** Scan mode's review of the photo just taken (corners, look, preview); null otherwise. */
     val scanReview: ScanReview? = null,
+    /** Rear lenses outside the default camera (CaptureEngine.getRearLenses); empty on most phones. */
+    val rearLenses: List<RearLens> = emptyList(),
+    /** The extra rear lens photo and video use (a [rearLenses] id); null = the default camera. */
+    val rearLensId: String? = null,
+    /** Video on the bound lens records through Camera2 (CaptureEngine.videoNeedsCamera2). */
+    val videoViaCamera2: Boolean = false,
+    /** The lens/zoom row (extra lenses + the main camera's presets) shown instead of the zoom presets; empty = plain presets. */
+    val lensRow: List<LensRow.Entry> = emptyList(),
 ) {
     /**
      * What the current mode, camera and settings support, and which pipeline the next shot
@@ -131,7 +142,12 @@ data class CameraUiState(
         get() = ModeCapabilities.forMode(
             currentMode, isFrontCamera, userPreferences, isLowLight,
             manualExposure = isProMode && proConfig.hasManualExposure,
+            videoViaCamera2 = videoViaCamera2,
         )
+
+    /** A recording holds the camera through Camera2 (Slow motion, Time lapse, Video on a lens without CameraX profiles). */
+    val isCamera2Recording: Boolean
+        get() = isRecording && (CameraModes.isCamera2Video(currentMode) || (currentMode == CameraMode.VIDEO && videoViaCamera2))
 
     /** The next Photo shot will use the Night pipeline (flash setting Auto Night in a dark scene). */
     val autoNightActive: Boolean
