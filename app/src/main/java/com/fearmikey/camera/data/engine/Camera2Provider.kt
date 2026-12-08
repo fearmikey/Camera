@@ -61,6 +61,7 @@ import kotlin.math.roundToInt
  *  - HDR: deterministic exposure bracket fused with OpenCV Mertens
  *  - RAW+JPEG stills (DNG via [DngCreator])
  *  - Slow motion via a constrained high-speed session + [MediaRecorder]
+ *  - Astro: long manual-exposure interval shooting for star trails ([AstroCapture])
  *
  * The caller ([HybridCaptureEngine]) must release CameraX before calling into
  * this class and restore it afterwards. Callbacks may arrive on a background thread.
@@ -265,6 +266,10 @@ class Camera2Provider(
     fun capture(pipeline: CapturePipeline, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
         if (pipeline in setOf(CapturePipeline.VIDEO, CapturePipeline.SLOW_MO, CapturePipeline.TIME_LAPSE)) {
             onError(Exception("Use the record button in video modes."))
+            return
+        }
+        if (pipeline == CapturePipeline.ASTRO) {
+            onError(Exception("Astro sessions start with startAstro."))
             return
         }
         runCapture(onSuccess, onError) { camera, ok, err ->
@@ -1829,6 +1834,64 @@ class Camera2Provider(
         onError(UnsupportedOperationException("Video snapshot not supported during slow motion"))
     }
 
+    // ---------------------------------------------------------------------
+    // Astro
+    // ---------------------------------------------------------------------
+
+    /** Session in progress; set on the main thread (start) and cleared from [AstroCapture]'s thread. */
+    @Volatile private var astro: AstroCapture? = null
+
+    override fun getAstroCapabilities(): com.fearmikey.camera.domain.model.AstroCapabilities? {
+        val cameraId = findCameraId(currentCameraSelector) ?: return null
+        return AstroCapture.capabilities(cameraManager.getCameraCharacteristics(cameraId))
+    }
+
+    /** [onEvent] is called on the Camera2 background thread (HybridCaptureEngine moves it to main). */
+    override fun startAstro(
+        config: com.fearmikey.camera.domain.model.AstroConfig,
+        onEvent: (com.fearmikey.camera.domain.model.AstroEvent) -> Unit,
+    ) {
+        if (astro != null) {
+            onEvent(com.fearmikey.camera.domain.model.AstroEvent.Finished(0, null, IllegalStateException("An Astro session is already running")))
+            return
+        }
+        startBackgroundThread()
+        val handler = backgroundHandler
+        val cameraId = findCameraId(currentCameraSelector)
+        if (handler == null || cameraId == null) {
+            onEvent(com.fearmikey.camera.domain.model.AstroEvent.Finished(0, null, IllegalStateException("No camera found")))
+            return
+        }
+        val session = try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            AstroCapture(
+                context = context,
+                cameraManager = cameraManager,
+                handler = handler,
+                cameraId = cameraId,
+                config = config,
+                zoomRatio = currentZoomRatio,
+                rotation = outputRotation(chars),
+                location = locationProvider(),
+                onEvent = { event ->
+                    if (event is com.fearmikey.camera.domain.model.AstroEvent.Finished) astro = null
+                    onEvent(event)
+                },
+            )
+        } catch (e: Exception) {
+            onEvent(com.fearmikey.camera.domain.model.AstroEvent.Finished(0, null, e))
+            return
+        }
+        astro = session
+        // Any device left open by an earlier capture goes first (on its thread), then Astro opens.
+        handler.post { closeCamera() }
+        session.start()
+    }
+
+    override fun stopAstro() {
+        astro?.stop()
+    }
+
     private fun findCameraId(selector: CameraSelector): String? {
         val lensFacing = if (selector == CameraSelector.DEFAULT_FRONT_CAMERA) {
             CameraCharacteristics.LENS_FACING_FRONT
@@ -1948,6 +2011,11 @@ class Camera2Provider(
     }
 
     override fun unbind() {
+        // The camera thread quits below: an Astro session can't report any more.
+        astro?.let { session ->
+            astro = null
+            backgroundHandler?.post { session.abandon() } ?: session.abandon()
+        }
         // Recording state belongs to the background thread; quitSafely still runs this.
         val handler = backgroundHandler
         if (handler != null) {

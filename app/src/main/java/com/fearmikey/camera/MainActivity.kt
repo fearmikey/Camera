@@ -428,6 +428,8 @@ fun CameraScreen(
     var showFlashOverlay by remember { mutableStateOf(false) }
     // Manual-controls tool whose dial is open (null = tool row only, zoom row visible).
     var selectedProTool by rememberSaveable { mutableStateOf<ProTool?>(ProTool.EXPOSURE) }
+    /** Open Astro dial (null = only the value chips). */
+    var selectedAstroTool by rememberSaveable { mutableStateOf<com.fearmikey.camera.ui.camera.AstroTool?>(null) }
     
     val systemBarsPadding = WindowInsets.systemBars.asPaddingValues()
     
@@ -725,6 +727,7 @@ fun CameraScreen(
                     // Screen flash only when this tap takes a photo right away (not a video
                     // mode, a panorama sweep, a timer start/cancel or a refused tap mid-processing).
                     val photoNow = !tapCaps.isVideo && state.currentMode != CameraMode.PANORAMA &&
+                        state.currentMode != CameraMode.ASTRO &&
                         !state.isProcessing && state.timerCountdown == null &&
                         !(tapCaps.supportsTimer && state.userPreferences.timer != com.fearmikey.camera.domain.model.TimerMode.OFF)
                     viewModel.toggleCapture()
@@ -791,6 +794,17 @@ fun CameraScreen(
                 overrideContent = if (uiState.isHoldStillCapture) {
                     // Night capture: the countdown dial takes the zoom row's place.
                     { com.fearmikey.camera.ui.camera.NightCaptureDial(nightCountdown, uiState.captureStage) }
+                } else if (uiState.currentMode == CameraMode.ASTRO) {
+                    // Astro: its value chips and dials take the zoom row's place (pinch still zooms).
+                    {
+                        com.fearmikey.camera.ui.camera.AstroPanel(
+                            config = prefs.astro,
+                            capabilities = uiState.astroCapabilities,
+                            selected = selectedAstroTool,
+                            onSelect = { selectedAstroTool = it },
+                            onConfigChange = { viewModel.updateAstroConfig(it) },
+                        )
+                    }
                 } else if (!uiState.isProMode || activeProTool == null) null else uiState.capabilities?.let { hw ->
                     {
                         ProToolControl(
@@ -893,6 +907,14 @@ fun CameraScreen(
                         Text(processingText, color = Color.White)
                     }
                 }
+            }
+
+            // A running Astro session takes over the whole screen (dark, red, Stop button).
+            uiState.astroSession?.let { session ->
+                com.fearmikey.camera.ui.camera.AstroSessionOverlay(
+                    session = session,
+                    onStop = { viewModel.stopAstroSession() },
+                )
             }
 
             // Low-light suggestion under the top bar (scanned codes float above the zoom row).

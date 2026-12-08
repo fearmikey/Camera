@@ -7,6 +7,9 @@ import com.fearmikey.camera.data.engine.analysis.CodeScanFrame
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import androidx.camera.core.MeteringPoint
+import com.fearmikey.camera.domain.model.AstroCapabilities
+import com.fearmikey.camera.domain.model.AstroConfig
+import com.fearmikey.camera.domain.model.AstroEvent
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CaptureStage
 import com.fearmikey.camera.domain.model.ProConfig
@@ -153,6 +156,24 @@ interface CaptureEngine {
      * next shot can be taken while the last one is blurred and saved.
      */
     fun setOnCaptureHandedOffListener(listener: () -> Unit)
+
+    /**
+     * What Astro mode can do on the current lens (manual sensor, real exposure range, RAW,
+     * exact Kelvin), or null when unknown. Reads camera characteristics: call off the main thread.
+     */
+    fun getAstroCapabilities(): AstroCapabilities? = null
+
+    /**
+     * Starts an Astro interval session (star trails) with [config] on the current lens. Events
+     * arrive on the main thread; exactly one [AstroEvent.Finished] ends every session,
+     * including failed starts.
+     */
+    fun startAstro(config: AstroConfig, onEvent: (AstroEvent) -> Unit) {
+        onEvent(AstroEvent.Finished(0, null, UnsupportedOperationException("Astro needs Camera2")))
+    }
+
+    /** Ends the running Astro session (keeps the frames already taken). */
+    fun stopAstro() = Unit
 
     fun unbind()
 }

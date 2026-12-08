@@ -39,6 +39,8 @@ data class UserPreferences(
     val zoomEnhance: Boolean = false,
     val zoomEnhanceDetail: ZoomEnhanceDetail = ZoomEnhanceDetail.AUTO,
     val zoomEnhanceDenoise: ZoomEnhanceDenoise = ZoomEnhanceDenoise.AUTO,
+    /** Astro mode's ISO, shutter, white balance, focus, frame count, gap and RAW setting. */
+    val astro: AstroConfig = AstroConfig(),
 ) {
     /** Flash behavior for CameraX captures (Auto Night never fires the flash). */
     val effectiveFlashMode: FlashMode

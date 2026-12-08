@@ -12,11 +12,13 @@ enum class CameraMode {
     LONG_EXPOSURE,
     /** Camera2 MediaRecorder recording at a low capture rate, played back at 30 fps. */
     TIME_LAPSE,
+    /** Tripod interval shooting with long manual exposures, for star trails (AstroCapture). */
+    ASTRO,
 }
 
 /** Mode rows shown under the shutter. Single source of truth for the UI. */
 object CameraModes {
-    val photo = listOf(CameraMode.LONG_EXPOSURE, CameraMode.PORTRAIT, CameraMode.PHOTO, CameraMode.NIGHT_SIGHT, CameraMode.PANORAMA)
+    val photo = listOf(CameraMode.LONG_EXPOSURE, CameraMode.PORTRAIT, CameraMode.PHOTO, CameraMode.NIGHT_SIGHT, CameraMode.ASTRO, CameraMode.PANORAMA)
     val video = listOf(CameraMode.SLOW_MO, CameraMode.VIDEO, CameraMode.TIME_LAPSE)
 
     fun label(mode: CameraMode): String = when (mode) {
@@ -28,6 +30,7 @@ object CameraModes {
         CameraMode.PANORAMA -> "Panorama"
         CameraMode.LONG_EXPOSURE -> "Long exposure"
         CameraMode.TIME_LAPSE -> "Time lapse"
+        CameraMode.ASTRO -> "Astro"
     }
 
     /** Modes recorded with Camera2 + MediaRecorder (no live preview while recording). */

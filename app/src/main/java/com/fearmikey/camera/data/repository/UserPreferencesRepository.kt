@@ -47,6 +47,14 @@ class UserPreferencesRepository(private val context: Context) {
         val ZOOM_ENHANCE = booleanPreferencesKey("zoom_enhance")
         val ZOOM_ENHANCE_DETAIL = stringPreferencesKey("zoom_enhance_detail")
         val ZOOM_ENHANCE_DENOISE = stringPreferencesKey("zoom_enhance_denoise")
+        val ASTRO_ISO = intPreferencesKey("astro_iso")
+        val ASTRO_SHUTTER_NS = longPreferencesKey("astro_shutter_ns")
+        /** 0 = auto white balance. */
+        val ASTRO_KELVIN = intPreferencesKey("astro_kelvin")
+        val ASTRO_FOCUS = floatPreferencesKey("astro_focus_diopters")
+        val ASTRO_FRAMES = intPreferencesKey("astro_frames")
+        val ASTRO_GAP_MS = longPreferencesKey("astro_gap_ms")
+        val ASTRO_RAW = booleanPreferencesKey("astro_raw")
     }
 
     private inline fun <reified T : Enum<T>> enumOr(value: String?, default: T): T =
@@ -106,6 +114,17 @@ class UserPreferencesRepository(private val context: Context) {
                 zoomEnhance = preferences[PreferencesKeys.ZOOM_ENHANCE] ?: false,
                 zoomEnhanceDetail = enumOr(preferences[PreferencesKeys.ZOOM_ENHANCE_DETAIL], ZoomEnhanceDetail.AUTO),
                 zoomEnhanceDenoise = enumOr(preferences[PreferencesKeys.ZOOM_ENHANCE_DENOISE], ZoomEnhanceDenoise.AUTO),
+                astro = AstroConfig().let { d ->
+                    AstroConfig(
+                        iso = preferences[PreferencesKeys.ASTRO_ISO] ?: d.iso,
+                        shutterNs = preferences[PreferencesKeys.ASTRO_SHUTTER_NS] ?: d.shutterNs,
+                        kelvin = preferences[PreferencesKeys.ASTRO_KELVIN].let { if (it == null) d.kelvin else it.takeIf { k -> k > 0 } },
+                        focusDiopters = preferences[PreferencesKeys.ASTRO_FOCUS] ?: d.focusDiopters,
+                        frames = preferences[PreferencesKeys.ASTRO_FRAMES] ?: d.frames,
+                        gapMs = preferences[PreferencesKeys.ASTRO_GAP_MS] ?: d.gapMs,
+                        saveRaw = preferences[PreferencesKeys.ASTRO_RAW] ?: d.saveRaw,
+                    )
+                },
             )
         }
 
@@ -212,6 +231,18 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updateZoomEnhance(enabled: Boolean) = put(PreferencesKeys.ZOOM_ENHANCE, enabled)
     suspend fun updateZoomEnhanceDetail(detail: ZoomEnhanceDetail) = put(PreferencesKeys.ZOOM_ENHANCE_DETAIL, detail.name)
     suspend fun updateZoomEnhanceDenoise(denoise: ZoomEnhanceDenoise) = put(PreferencesKeys.ZOOM_ENHANCE_DENOISE, denoise.name)
+
+    suspend fun updateAstroConfig(config: AstroConfig) {
+        context.dataStore.edit { p ->
+            p[PreferencesKeys.ASTRO_ISO] = config.iso
+            p[PreferencesKeys.ASTRO_SHUTTER_NS] = config.shutterNs
+            p[PreferencesKeys.ASTRO_KELVIN] = config.kelvin ?: 0
+            p[PreferencesKeys.ASTRO_FOCUS] = config.focusDiopters
+            p[PreferencesKeys.ASTRO_FRAMES] = config.frames
+            p[PreferencesKeys.ASTRO_GAP_MS] = config.gapMs
+            p[PreferencesKeys.ASTRO_RAW] = config.saveRaw
+        }
+    }
 
     suspend fun updateVideoStabilization(enabled: Boolean) {
         context.dataStore.edit { preferences ->

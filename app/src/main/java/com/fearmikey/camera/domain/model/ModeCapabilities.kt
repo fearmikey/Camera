@@ -24,7 +24,9 @@ enum class CapturePipeline(
     RAW_STILL(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
     VIDEO(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     SLOW_MO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
-    TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false);
+    TIME_LAPSE(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false),
+    /** Astro interval session (CaptureEngine.startAstro): runs until done or stopped, own overlay. */
+    ASTRO(usesCamera2 = true, reportsProgress = false, showsProcessingOverlay = false);
 
     /**
      * The capture keeps the viewfinder visible with a "Hold still" pill, a countdown dial and
@@ -184,6 +186,7 @@ data class ModeCapabilities(
             CameraMode.VIDEO -> CapturePipeline.VIDEO
             CameraMode.SLOW_MO -> CapturePipeline.SLOW_MO
             CameraMode.TIME_LAPSE -> CapturePipeline.TIME_LAPSE
+            CameraMode.ASTRO -> CapturePipeline.ASTRO
             CameraMode.PHOTO -> when {
                 isFrontCamera -> CapturePipeline.PHOTO
                 prefs.saveMode == ImageSaveMode.RAW_JPEG -> CapturePipeline.RAW_STILL
