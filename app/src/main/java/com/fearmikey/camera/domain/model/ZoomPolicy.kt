@@ -39,7 +39,10 @@ data class ZoomPolicy(
             labelScale: Float,
         ): ZoomPolicy {
             if (mode != CameraMode.PORTRAIT) {
-                return ZoomPolicy(minZoom, maxZoom, lensPresets, 1f.coerceIn(minZoom, maxZoom))
+                // Rear Photo crops past the camera's maximum (ExtendedZoom: 30x -> 100x).
+                val top = ExtendedZoom.maxRatio(mode, isFront, maxZoom)
+                val presets = ExtendedZoom.presets(lensPresets, maxZoom, top)
+                return ZoomPolicy(minZoom, top, presets, 1f.coerceIn(minZoom, maxZoom))
             }
             return if (isFront) {
                 // Full selfie field of view (".7x") by default, with the 1x crop one tap away.
