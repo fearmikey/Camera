@@ -62,6 +62,7 @@ body:
         - Manual controls
         - RAW + JPEG
         - Code scanner
+        - Scan (documents)
         - Settings
         - Something else
     validations:

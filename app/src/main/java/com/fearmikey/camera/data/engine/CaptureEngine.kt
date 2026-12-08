@@ -3,7 +3,9 @@ package com.fearmikey.camera.data.engine
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.lifecycle.LifecycleOwner
+import android.graphics.Bitmap
 import com.fearmikey.camera.data.engine.analysis.CodeScanFrame
+import com.fearmikey.camera.data.engine.analysis.DocumentFrame
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureResult
 import androidx.camera.core.MeteringPoint
@@ -148,6 +150,26 @@ interface CaptureEngine {
      * [PortraitFaceFrame.EMPTY] whenever the camera rebinds.
      */
     fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit)
+
+    /**
+     * Live document outline (main thread) while in SCAN mode, for the viewfinder overlay;
+     * [DocumentFrame.EMPTY] whenever the camera rebinds.
+     */
+    fun setOnDocumentListener(listener: (DocumentFrame) -> Unit) = Unit
+
+    /**
+     * Scan mode: takes a photo into memory (upright, cropped to the viewfinder) and looks for the
+     * document in it. [onCaptured] (main thread) gets the photo and the outline (DocumentQuad
+     * layout), null when none was found. Nothing is saved yet.
+     */
+    fun captureDocument(onCaptured: (Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) {
+        onError(UnsupportedOperationException("Scanning isn't available"))
+    }
+
+    /** Saves a finished scan as a JPEG; [onSuccess] (main thread) gets its URI. */
+    fun saveDocument(page: Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        onError(UnsupportedOperationException("Scanning isn't available"))
+    }
 
     /**
      * Called (main thread) when the capture in progress no longer needs the camera or the

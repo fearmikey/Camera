@@ -102,6 +102,10 @@ class CameraViewModel(
     private val _portraitFaces = MutableStateFlow(PortraitFaceFrame.EMPTY)
     val portraitFaces: StateFlow<PortraitFaceFrame> = _portraitFaces.asStateFlow()
 
+    /** Scan mode's live document outline (separate from [uiState]: it updates many times a second). */
+    private val _documentFrame = MutableStateFlow(com.fearmikey.camera.data.engine.analysis.DocumentFrame.EMPTY)
+    val documentFrame: StateFlow<com.fearmikey.camera.data.engine.analysis.DocumentFrame> = _documentFrame.asStateFlow()
+
     private var sensorManager: SensorManager? = null
     private var rotationSensor: Sensor? = null
     
@@ -167,6 +171,7 @@ class CameraViewModel(
         }
         captureEngine.setOnCodeScanListener { frame -> onCodeScanFrame(frame) }
         captureEngine.setOnPortraitFacesListener { frame -> _portraitFaces.value = frame }
+        captureEngine.setOnDocumentListener { frame -> _documentFrame.value = frame }
         captureEngine.setOnCaptureHandedOffListener {
             // The frame is captured and its photo is finished in the background (Portrait): the
             // shutter is free again, and the thumbnail shows that something is still coming.
@@ -600,7 +605,8 @@ class CameraViewModel(
 
     fun setMode(mode: CameraMode) {
         if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing || _uiState.value.isSlowCapture ||
-            _uiState.value.astroSession != null
+            _uiState.value.astroSession != null ||
+            _uiState.value.scanReview != null
         ) return
         val previous = _uiState.value.currentMode
         if (mode == previous) return
@@ -764,6 +770,10 @@ class CameraViewModel(
 
         // One capture at a time (shutter, volume key, palm timer).
         if (_uiState.value.isProcessing) return
+        if (_uiState.value.currentMode == CameraMode.SCAN) {
+            captureScan()
+            return
+        }
         // Snapshot the pipeline now: the scene state may change while the burst runs.
         _uiState.update { it.copy(isProcessing = true, capturePipeline = it.modeCaps.pipeline, captureProgress = 0f, captureStage = null) }
         val capture = Any()
@@ -873,6 +883,143 @@ class CameraViewModel(
             val s = state.astroSession ?: return@update state
             val next = state.copy(astroSession = s.after(event))
             if (event is AstroEvent.Saved) next.copy(lastCapturedUri = event.uri.toUri()) else next
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Scan
+    // ---------------------------------------------------------------------
+
+    private var scanPreviewJob: Job? = null
+
+    /**
+     * Scan mode shutter: the photo stays in memory and opens the review. With a document found
+     * it goes straight to the flattened page; without, to the corner editor with a default
+     * outline to drag into place.
+     */
+    private fun captureScan() {
+        // The volume key still reaches here while the review is open: one scan at a time.
+        if (_uiState.value.scanReview != null) return
+        _uiState.update { it.copy(isProcessing = true, capturePipeline = CapturePipeline.SCAN) }
+        captureEngine.playShutterSound()
+        captureEngine.captureDocument(
+            onCaptured = { photo, corners ->
+                val filter = _uiState.value.userPreferences.scanFilter
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        capturePipeline = null,
+                        scanReview = ScanReview(
+                            source = photo,
+                            corners = corners ?: DocumentQuad.DEFAULT,
+                            detectedCorners = corners,
+                            filter = filter,
+                            step = if (corners != null) ScanStep.RESULT else ScanStep.ADJUST,
+                        ),
+                    )
+                }
+                if (corners != null) renderScanPreview() else showMessage("No document found. Drag the corners into place", 3500)
+            },
+            onError = { error ->
+                android.util.Log.e("CameraViewModel", "Scan capture failed", error)
+                _uiState.update { it.copy(isProcessing = false, capturePipeline = null) }
+                showMessage("Capture failed")
+            },
+        )
+    }
+
+    /** Corner drag in the review (already checked to be a valid outline). */
+    fun setScanCorners(corners: FloatArray) {
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(corners = corners)) }
+    }
+
+    /** Back to the detected outline, or the default one if nothing was detected. */
+    fun resetScanCorners() {
+        _uiState.update { s ->
+            s.copy(scanReview = s.scanReview?.let { it.copy(corners = it.detectedCorners ?: DocumentQuad.DEFAULT) })
+        }
+    }
+
+    fun setScanFilter(filter: ScanFilter) {
+        val review = _uiState.value.scanReview ?: return
+        if (review.filter == filter) return
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(filter = filter, preview = null)) }
+        viewModelScope.launch { userPreferencesRepository.updateScanFilter(filter) }
+        renderScanPreview()
+    }
+
+    /** From the page to the corner editor. */
+    fun adjustScan() {
+        scanPreviewJob?.cancel()
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(step = ScanStep.ADJUST)) }
+    }
+
+    /** From the corner editor to the flattened page. */
+    fun finishScanAdjust() {
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(step = ScanStep.RESULT, preview = null)) }
+        renderScanPreview()
+    }
+
+    /** Discards the photo (nothing was saved) and returns to the viewfinder. */
+    fun closeScan() {
+        scanPreviewJob?.cancel()
+        _uiState.update { it.copy(scanReview = null) }
+    }
+
+    /** Flattens at full resolution, saves, and returns to the viewfinder. */
+    fun saveScan() {
+        val review = _uiState.value.scanReview ?: return
+        if (review.saving) return
+        scanPreviewJob?.cancel()
+        _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = true)) }
+        viewModelScope.launch {
+            val page = withContext(Dispatchers.Default) {
+                com.fearmikey.camera.data.engine.processing.DocumentScanner.render(review.source, review.corners, review.filter)
+            }
+            if (page == null) {
+                _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = false)) }
+                showMessage("Couldn't process the scan")
+                return@launch
+            }
+            captureEngine.saveDocument(
+                page,
+                onSuccess = { uri ->
+                    page.recycle()
+                    _uiState.update { it.copy(scanReview = null, lastCapturedUri = uri.toUri()) }
+                    showMessage("Scan saved")
+                    viewModelScope.launch {
+                        delay(500.milliseconds)
+                        refreshThumbnail()
+                    }
+                },
+                onError = { error ->
+                    page.recycle()
+                    android.util.Log.e("CameraViewModel", "Saving the scan failed", error)
+                    _uiState.update { s -> s.copy(scanReview = s.scanReview?.copy(saving = false)) }
+                    showMessage("Couldn't save the scan")
+                },
+            )
+        }
+    }
+
+    /** Renders the page at screen size for the current corners and look (the latest wins). */
+    private fun renderScanPreview() {
+        scanPreviewJob?.cancel()
+        val review = _uiState.value.scanReview ?: return
+        scanPreviewJob = viewModelScope.launch {
+            val page = withContext(Dispatchers.Default) {
+                com.fearmikey.camera.data.engine.processing.DocumentScanner.render(
+                    review.source, review.corners, review.filter, maxPixels = SCAN_PREVIEW_PIXELS,
+                )
+            }
+            _uiState.update { s ->
+                val current = s.scanReview
+                // Still the same photo, outline and look: show it.
+                if (page != null && current != null && current.source === review.source &&
+                    current.corners === review.corners && current.filter == review.filter
+                ) s.copy(scanReview = current.copy(preview = page)) else s
+            }
+            if (page == null && _uiState.value.scanReview?.source === review.source) showMessage("Couldn't process the scan")
         }
     }
 
@@ -1540,6 +1687,8 @@ class CameraViewModel(
     }
 
     private companion object {
+        /** Scan review previews: screen-sized, fast to flatten. */
+        const val SCAN_PREVIEW_PIXELS = 2_500_000L
         /** Beyond this elevation the phone counts as pointing up/down: no horizon or orientation change. */
         const val FLAT_ANGLE_DEG = 60f
         /** Roll must pass 45 + 10 degrees before the UI orientation flips. */

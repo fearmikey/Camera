@@ -13,6 +13,7 @@ add_library(panorama_engine SHARED
         PortraitDepthNet.cpp
         PortraitEngine.cpp
         PortraitSegNet.cpp
+        ScanEngine.cpp
         panorama_jni.cpp
         vision_jni.cpp
         ZoomEnhanceNet.cpp)

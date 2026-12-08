@@ -115,4 +115,12 @@ object NativeVisionBridge {
         faceBottom: Float,
         otherFaces: FloatArray?,
     ): FloatArray?
+
+    // Scan mode (ScanEngine.cpp). Use DocumentScanner rather than calling these directly.
+    // Document outline in [bitmap] (ARGB_8888): TL TR BR BL as x,y normalized 0..1, or null.
+    external fun nativeDetectDocument(bitmap: Bitmap): FloatArray?
+
+    // Flattens the outline [cornersPx] (TL TR BR BL, pixels of [src]) into [out], whose size is
+    // the page size, and applies the scan look [mode] (ScanFilter.nativeMode).
+    external fun nativeWarpDocument(src: Bitmap, cornersPx: FloatArray, out: Bitmap, mode: Int): Boolean
 }

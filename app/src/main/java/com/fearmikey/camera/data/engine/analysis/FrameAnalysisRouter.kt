@@ -9,13 +9,14 @@ import com.fearmikey.camera.data.engine.gesture.GestureAnalyzer
 
 /**
  * CameraX allows one analyzer per ImageAnalysis, so this fans each frame out to
- * the enabled sub-analyzers (palm timer, QR/barcode scanner, Portrait face tracking)
- * and closes it afterwards.
+ * the enabled sub-analyzers (palm timer, QR/barcode scanner, Portrait face tracking,
+ * Scan-mode document outline) and closes it afterwards.
  */
 class FrameAnalysisRouter(
     private val gesture: GestureAnalyzer?,
     private val codes: CodeScanAnalyzer?,
     private val portraitFaces: PortraitFaceAnalyzer? = null,
+    private val documents: DocumentAnalyzer? = null,
 ) : ImageAnalysis.Analyzer {
     override fun analyze(image: ImageProxy) {
         try {
@@ -23,6 +24,7 @@ class FrameAnalysisRouter(
             // should not wait for the slower analyzers.
             portraitFaces?.processFrame(image)
             codes?.processFrame(image)
+            documents?.processFrame(image)
             gesture?.processFrame(image)
         } finally {
             image.close()

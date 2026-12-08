@@ -344,4 +344,14 @@ class HybridCaptureEngine(
         cameraXProvider.setOnPortraitFacesListener(listener)
         camera2Provider.setOnPortraitFacesListener(listener)
     }
+
+    // Scan mode runs on CameraX (live analysis + in-memory still); Camera2 keeps the defaults.
+    override fun setOnDocumentListener(listener: (com.fearmikey.camera.data.engine.analysis.DocumentFrame) -> Unit) =
+        cameraXProvider.setOnDocumentListener(listener)
+
+    override fun captureDocument(onCaptured: (android.graphics.Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) =
+        cameraXProvider.captureDocument(onCaptured, onError)
+
+    override fun saveDocument(page: android.graphics.Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) =
+        cameraXProvider.saveDocument(page, onSuccess, onError)
 }
