@@ -42,6 +42,7 @@ import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
+import com.fearmikey.camera.domain.model.ExtendedZoom
 import com.fearmikey.camera.domain.model.FlashMode
 import com.fearmikey.camera.domain.model.FrameGeometry
 import com.fearmikey.camera.domain.model.PanoramaProgress
@@ -156,7 +157,7 @@ class CameraXProvider(
      * same zoom to an open camera is harmless.
      */
     private val cameraOpenObserver = androidx.lifecycle.Observer<CameraState> { state ->
-        if (state.type == CameraState.Type.OPEN) camera?.cameraControl?.setZoomRatio(zoomRatio)
+        if (state.type == CameraState.Type.OPEN) camera?.cameraControl?.setZoomRatio(hardwareZoom())
     }
     /** Visible viewfinder width / height (setViewfinderAspectRatio); null until measured. */
     private var viewfinderWOverH: Float? = null
@@ -533,7 +534,7 @@ class CameraXProvider(
         camera?.let { cam ->
             if (hadFocusHold) cam.cameraControl.cancelFocusAndMetering()
             applyProConfigLive()
-            if (zoomRatio != 1f) cam.cameraControl.setZoomRatio(zoomRatio)
+            if (zoomRatio != 1f) cam.cameraControl.setZoomRatio(hardwareZoom())
             if (exposureIndex != 0) {
                 val range = cam.cameraInfo.exposureState.exposureCompensationRange
                 cam.cameraControl.setExposureCompensationIndex(exposureIndex.coerceIn(range.lower, range.upper))
@@ -801,7 +802,10 @@ class CameraXProvider(
             currentMode == CameraMode.SLOW_MO -> onError(Exception("Capture photo not supported in Slow Mo mode."))
             currentPrefs.resolution == ResolutionMode.MP_12 && !isFrontCamera ->
                 withSetShutter { captureBinnedPhoto(onSuccess, onError) }
-            else -> withSetShutter { captureSinglePhoto(onSuccess, onError) }
+            else -> withSetShutter {
+                val extra = extraCrop()
+                if (extra > 1f) captureExtendedZoomPhoto(extra, onSuccess, onError) else captureSinglePhoto(onSuccess, onError)
+            }
         }
     }
 
@@ -1077,8 +1081,17 @@ class CameraXProvider(
 
     override fun setZoom(ratio: Float) {
         zoomRatio = ratio
-        camera?.cameraControl?.setZoomRatio(ratio)
+        camera?.cameraControl?.setZoomRatio(hardwareZoom())
     }
+
+    /** The camera's own maximum zoom (CameraX maxZoomRatio), or 0 while unknown. */
+    private fun maxHardwareZoom(): Float = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 0f
+
+    /** [zoomRatio] up to the camera's maximum: past it Photo crops (ExtendedZoom). */
+    private fun hardwareZoom(): Float = ExtendedZoom.hardwareRatio(zoomRatio, maxHardwareZoom())
+
+    /** The center crop on top of the camera's zoom (1 = none), read at the shutter. */
+    private fun extraCrop(): Float = ExtendedZoom.extraCrop(zoomRatio, maxHardwareZoom())
 
     override fun setFlashMode(flashMode: FlashMode) {
         imageCapture?.flashMode = flashMode.toCameraX()
@@ -1484,12 +1497,21 @@ class CameraXProvider(
         )
     }
 
-    /** Center-crops an upright [bitmap] to the viewfinder (in-memory captures ignore the crop rect). */
-    private fun cropToViewfinder(bitmap: Bitmap): Bitmap {
-        val aspect = photoCropAspect() ?: return bitmap
-        val box = FrameGeometry.centerCrop(bitmap.width, bitmap.height, aspect)
+    /**
+     * Center-crops an upright [bitmap] to the viewfinder (in-memory captures ignore the crop rect).
+     * Zoom past the camera's maximum ([extra] > 1, ExtendedZoom) crops further and scales the
+     * crop back to the viewfinder crop's size in the same pass, like the camera's digital zoom.
+     */
+    private fun cropToViewfinder(bitmap: Bitmap, extra: Float = 1f): Bitmap {
+        val aspect = photoCropAspect()
+        val view = aspect?.let { FrameGeometry.centerCrop(bitmap.width, bitmap.height, it) }
+            ?: FrameGeometry.Box(0, 0, bitmap.width, bitmap.height)
+        val box = ExtendedZoom.cropBox(view, extra)
         if (box.width == bitmap.width && box.height == bitmap.height) return bitmap
-        return Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height).also {
+        val matrix = if (box.width != view.width) {
+            Matrix().apply { setScale(view.width.toFloat() / box.width, view.height.toFloat() / box.height) }
+        } else null
+        return Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height, matrix, matrix != null).also {
             if (it !== bitmap) bitmap.recycle()
         }
     }
@@ -1541,6 +1563,76 @@ class CameraXProvider(
                 }
             }
         )
+    }
+
+    /**
+     * Full-resolution shot past the camera's maximum zoom (ExtendedZoom): CameraX can't crop a
+     * photo it writes itself, so this one is taken in memory, only the [extra] center crop of
+     * the JPEG is decoded (a few MP instead of a 50 MP frame), and it is scaled to the
+     * viewfinder crop's size, at most [EXTENDED_ZOOM_MAX_PIXELS] (it holds no more detail).
+     */
+    private fun captureExtendedZoomPhoto(extra: Float, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        val capture = imageCapture ?: run {
+            setShutterDone()
+            onError(IllegalStateException("Camera not ready"))
+            return
+        }
+        val location = locationProvider()
+        capture.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                setShutterDone()
+                scope.launch(Dispatchers.Default) {
+                    try {
+                        val photo = try { decodeExtendedZoomCrop(image, extra) } finally { image.close() }
+                        val uri = mediaSaver.saveJpeg(photo, "IMG", location)
+                        photo.recycle()
+                        withContext(Dispatchers.Main) {
+                            if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save photo"))
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Extended zoom capture failed", e)
+                        withContext(Dispatchers.Main) { onError(e) }
+                    }
+                }
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                setShutterDone()
+                onError(exception)
+            }
+        })
+    }
+
+    /** The upright [extra] crop of [image] (see [captureExtendedZoomPhoto]); the caller closes it. */
+    private fun decodeExtendedZoomCrop(image: ImageProxy, extra: Float): Bitmap {
+        val rotation = image.imageInfo.rotationDegrees
+        // A centered crop of the stored frame is the same centered crop once it is upright.
+        val view = photoCropAspect()?.let { FrameGeometry.centerCrop(image.width, image.height, it) }
+            ?: FrameGeometry.Box(0, 0, image.width, image.height)
+        val box = ExtendedZoom.cropBox(view, extra)
+        val crop = if (image.format == android.graphics.ImageFormat.JPEG) {
+            val buffer = image.planes[0].buffer.duplicate().apply { rewind() }
+            val bytes = ByteArray(buffer.remaining()).also { buffer.get(it) }
+            val region = android.graphics.Rect(box.left, box.top, box.left + box.width, box.top + box.height)
+            android.graphics.BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
+                .run { try { decodeRegion(region, null) } finally { recycle() } }
+                ?: throw Exception("Could not decode the photo")
+        } else {
+            val raw = image.toBitmap()
+            Bitmap.createBitmap(raw, box.left, box.top, box.width, box.height).also { if (it !== raw) raw.recycle() }
+        }
+        val cropPixels = crop.width.toDouble() * crop.height
+        val scale = minOf(
+            view.width.toDouble() / crop.width,
+            kotlin.math.sqrt(EXTENDED_ZOOM_MAX_PIXELS / cropPixels),
+        ).toFloat().coerceAtLeast(1f)
+        if (scale == 1f && rotation == 0) return crop
+        val matrix = Matrix().apply {
+            postScale(scale, scale)
+            postRotate(rotation.toFloat())
+        }
+        return Bitmap.createBitmap(crop, 0, 0, crop.width, crop.height, matrix, true)
+            .also { if (it !== crop) crop.recycle() }
     }
 
     /**
@@ -1686,6 +1778,7 @@ class CameraXProvider(
         // Zoom Enhance decides on the zoom, lenses and light at the shutter (see enhanceAndSave).
         val prefs = currentPrefs
         val zoom = zoomRatio
+        val extra = extraCrop()
         val lensStops = if (prefs.zoomEnhance && !isFrontCamera) currentLensStops() else null
         val iso = previewIso
         val shutterAt = System.currentTimeMillis()
@@ -1699,7 +1792,7 @@ class CameraXProvider(
                         // photo is finished long after the next shots.
                         val binned = try {
                             processor.processPixelBinning(image)
-                                ?.let { cropToViewfinder(it) }
+                                ?.let { cropToViewfinder(it, extra) }
                                 ?: throw Exception("Pixel binning failed")
                         } finally {
                             image.close()
@@ -1823,6 +1916,8 @@ class CameraXProvider(
         const val PORTRAIT_MAX_PIXELS = 12_600_000L
         /** Scan stills: plenty for text at A4 (about 300 dpi), light enough to flatten quickly. */
         const val SCAN_MAX_PIXELS = 12_600_000L
+        /** Full-resolution shots past the camera's maximum zoom: the crop scaled to at most this. */
+        const val EXTENDED_ZOOM_MAX_PIXELS = 12_600_000.0
         // Portraits that may be waiting or in work behind the shutter (see capturePortrait).
         const val PORTRAIT_MAX_PENDING = 2
         // Zoom Enhance copies that may be waiting or in work behind the shutter (see enhanceAndSave).

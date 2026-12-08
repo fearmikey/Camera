@@ -40,6 +40,7 @@ import com.fearmikey.camera.data.repository.MediaSaver
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
 import com.fearmikey.camera.domain.model.CapturePipeline
+import com.fearmikey.camera.domain.model.ExtendedZoom
 import com.fearmikey.camera.domain.model.FlashMode
 import com.fearmikey.camera.domain.model.FrameGeometry
 import com.fearmikey.camera.domain.model.HdrBracket
@@ -363,11 +364,16 @@ class Camera2Provider(
      * [bitmap] when a new one is made.
      */
     private fun finishBitmap(bitmap: Bitmap, chars: CameraCharacteristics): Bitmap {
-        val box = photoAspect()?.let { FrameGeometry.centerCrop(bitmap.width, bitmap.height, it) }
+        val view = photoAspect()?.let { FrameGeometry.centerCrop(bitmap.width, bitmap.height, it) }
             ?: FrameGeometry.Box(0, 0, bitmap.width, bitmap.height)
+        // Zoom past the camera's maximum: crop further and scale back to the view's size.
+        val box = ExtendedZoom.cropBox(view, extraCrop())
         val mirror = currentPrefs.mirrorSelfies && isFront(chars)
         if (!mirror && box.width == bitmap.width && box.height == bitmap.height) return bitmap
-        val matrix = Matrix().apply { if (mirror) postScale(-1f, 1f) }
+        val matrix = Matrix().apply {
+            if (box.width != view.width) postScale(view.width.toFloat() / box.width, view.height.toFloat() / box.height)
+            if (mirror) postScale(-1f, 1f)
+        }
         return Bitmap.createBitmap(bitmap, box.left, box.top, box.width, box.height, matrix, true).also {
             if (it !== bitmap) bitmap.recycle()
         }
@@ -388,7 +394,10 @@ class Camera2Provider(
         // A long-press lock replaces the tap: the picture has been recomposed since, so the
         // spot now shows something else. The lens position is reused and the frame metered whole.
         if (lockedFocus(chars) != null) return null
-        val (x, y) = focusPoint ?: return null
+        val extra = extraCrop()
+        // The tap is on the visible (cropped) view; map it into the camera's zoomed frame.
+        val (x, y) = focusPoint?.let { (px, py) -> ExtendedZoom.visibleToFrame(px, extra) to ExtendedZoom.visibleToFrame(py, extra) }
+            ?: return null
         val active = chars[CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE] ?: return null
         val maxAf = chars[CameraCharacteristics.CONTROL_MAX_REGIONS_AF] ?: 0
         val maxAe = chars[CameraCharacteristics.CONTROL_MAX_REGIONS_AE] ?: 0
@@ -402,8 +411,8 @@ class Camera2Provider(
             sensorOrientation = chars[CameraCharacteristics.SENSOR_ORIENTATION] ?: 90,
             isFront = isFront(chars),
         )
-        val w = (active.width() * TAP_REGION_SIZE).roundToInt().coerceAtLeast(1)
-        val h = (active.height() * TAP_REGION_SIZE).roundToInt().coerceAtLeast(1)
+        val w = (active.width() * TAP_REGION_SIZE / extra).roundToInt().coerceAtLeast(1)
+        val h = (active.height() * TAP_REGION_SIZE / extra).roundToInt().coerceAtLeast(1)
         val left = ((ax * active.width()).roundToInt() - w / 2).coerceIn(0, active.width() - w)
         val top = ((ay * active.height()).roundToInt() - h / 2).coerceIn(0, active.height() - h)
         return TapMetering(MeteringRectangle(left, top, w, h, MeteringRectangle.METERING_WEIGHT_MAX), focus)
@@ -464,7 +473,8 @@ class Camera2Provider(
     }
 
     private fun applyCommon(builder: CaptureRequest.Builder) {
-        builder[CaptureRequest.CONTROL_ZOOM_RATIO] = currentZoomRatio
+        // Past the camera's maximum the rest is a crop of the result (extraCrop, finishBitmap).
+        builder[CaptureRequest.CONTROL_ZOOM_RATIO] = ExtendedZoom.hardwareRatio(currentZoomRatio, maxHardwareZoom())
         // Honor the user's brightness slider (metering during warm-up includes it).
         builder[CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION] = exposureIndex
     }
@@ -1369,7 +1379,10 @@ class Camera2Provider(
      * only tagged EXIF), mirrors front selfies if wanted and re-encodes it.
      */
     private fun finishJpeg(bytes: ByteArray, size: Size, chars: CameraCharacteristics, location: Location?): Uri? {
-        val box = photoAspect()?.let { FrameGeometry.centerCrop(size.width, size.height, it) }
+        val extra = extraCrop()
+        val view = photoAspect()?.let { FrameGeometry.centerCrop(size.width, size.height, it) }
+        // Zoom past the camera's maximum (ExtendedZoom): decode only that crop, scaled back below.
+        val box = if (extra > 1f) ExtendedZoom.cropBox(view ?: FrameGeometry.Box(0, 0, size.width, size.height), extra) else view
         val crop = box != null && (box.width != size.width || box.height != size.height)
         val mirror = currentPrefs.mirrorSelfies && isFront(chars)
         if (!crop && !mirror) return saveJpegBytes(bytes)
@@ -1387,7 +1400,11 @@ class Camera2Provider(
         val decoded = BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
             .run { try { decodeRegion(region, null) } finally { recycle() } }
             ?: return null
-        val upright = rotate(decoded, degrees)
+        val full = if (box != null && extra > 1f) {
+            val target = view ?: FrameGeometry.Box(0, 0, size.width, size.height)
+            Bitmap.createScaledBitmap(decoded, target.width, target.height, true).also { if (it !== decoded) decoded.recycle() }
+        } else decoded
+        val upright = rotate(full, degrees)
         val finished = if (mirror) {
             Bitmap.createBitmap(upright, 0, 0, upright.width, upright.height, Matrix().apply { postScale(-1f, 1f) }, true)
                 .also { if (it !== upright) upright.recycle() }
@@ -2017,6 +2034,21 @@ class Camera2Provider(
         // Applied to Camera2 bursts so Night/HDR respect the selected zoom.
         currentZoomRatio = ratio
     }
+
+    /** CONTROL_ZOOM_RATIO_RANGE's upper end per camera id (read once; 0 = unknown). */
+    private val maxZoomCache = java.util.concurrent.ConcurrentHashMap<String, Float>()
+
+    /** The current camera's own maximum zoom, or 0 while unknown. */
+    private fun maxHardwareZoom(): Float {
+        val id = findCameraId(currentCameraSelector) ?: return 0f
+        return maxZoomCache.getOrPut(id) {
+            runCatching { cameraManager.getCameraCharacteristics(id)[CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE]?.upper }
+                .getOrNull() ?: 0f
+        }
+    }
+
+    /** Center crop on top of the camera's zoom for zoom past its maximum (ExtendedZoom; 1 = none). */
+    private fun extraCrop(): Float = ExtendedZoom.extraCrop(currentZoomRatio, maxHardwareZoom())
 
     /** Remembers the tap; the next capture meters and focuses there (CameraX reports focus). */
     override fun focusAt(x: Float, y: Float, lock: Boolean, onComplete: (Boolean) -> Unit) {

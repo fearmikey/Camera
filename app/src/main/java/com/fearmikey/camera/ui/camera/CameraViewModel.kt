@@ -63,6 +63,14 @@ class CameraViewModel(
     val zoomState: StateFlow<ZoomUiState> = _zoomState.asStateFlow()
 
     /**
+     * Center crop the viewfinder adds on top of the camera's zoom past its maximum (rear Photo up
+     * to 100x, ExtendedZoom; 1 = none). CameraPreview scales the PreviewView by it in the draw phase.
+     */
+    val viewfinderCrop: StateFlow<Float> = combine(_zoomState, _uiState) { zoom, state ->
+        ExtendedZoom.extraCrop(zoom.level, state.capabilities?.zoomRange?.upper ?: 0f)
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, 1f)
+
+    /**
      * Panorama corner preview / sweep progress (one update per analysis frame in Panorama),
      * separate from [uiState] for the same reason. Null outside Panorama and between sweeps.
      */

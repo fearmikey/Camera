@@ -43,10 +43,26 @@ class ZoomPolicyTest {
 
     @Test
     fun otherModesUseTheCameraRangeAndPresets() {
-        val p = ZoomPolicy.forMode(CameraMode.PHOTO, false, 0.5f, 30f, pixelRearPresets, 1f)
+        val p = ZoomPolicy.forMode(CameraMode.VIDEO, false, 0.5f, 30f, pixelRearPresets, 1f)
         assertEquals(pixelRearPresets, p.presets)
         assertEquals(1f, p.defaultRatio)
         assertEquals(0.5f, p.min)
         assertEquals(30f, p.max)
+    }
+
+    @Test
+    fun rearPhotoZoomsPastTheCameraTo100xWithA100Preset() {
+        val p = ZoomPolicy.forMode(CameraMode.PHOTO, false, 0.5f, 30f, pixelRearPresets, 1f)
+        assertEquals(pixelRearPresets + 100f, p.presets)
+        assertEquals(1f, p.defaultRatio)
+        assertEquals(0.5f, p.min)
+        assertEquals(100f, p.max)
+    }
+
+    @Test
+    fun frontPhotoKeepsTheCameraRange() {
+        val p = ZoomPolicy.forMode(CameraMode.PHOTO, true, 1f, 8f, wideSelfiePresets, 0.7f)
+        assertEquals(wideSelfiePresets, p.presets)
+        assertEquals(8f, p.max)
     }
 }

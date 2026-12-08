@@ -37,6 +37,7 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -484,6 +485,7 @@ fun CameraScreen(
                 // The flow's value, not the Compose state: it is current even between frames, so
                 // several pinch events in one frame each build on the previous one.
                 zoomLevel = { viewModel.zoomState.value.level },
+                viewfinderCrop = viewModel.viewfinderCrop,
                 isFrontCamera = uiState.isFrontCamera,
                 gridMode = uiState.userPreferences.gridMode,
                 showLeveler = uiState.userPreferences.showLeveler,
@@ -1082,6 +1084,12 @@ fun CameraPreview(
     aspectRatio: DomainAspectRatio,
     /** Current zoom ratio, read when a pinch event arrives. */
     zoomLevel: () -> Float,
+    /**
+     * Crop past the camera's maximum zoom (CameraViewModel.viewfinderCrop, 1 = none): the
+     * PreviewView is scaled by it around its center in the draw phase (a GPU transform of its
+     * TextureView, no recomposition), and taps are mapped back into the uncropped frame.
+     */
+    viewfinderCrop: StateFlow<Float> = NoViewfinderCrop,
     isFrontCamera: Boolean,
     gridMode: com.fearmikey.camera.domain.model.GridMode,
     showLeveler: Boolean,
@@ -1145,6 +1153,8 @@ fun CameraPreview(
     val haptics = LocalHapticFeedback.current
     var totalDragX by remember { mutableFloatStateOf(0f) }
     val focusState by focusFlow.collectAsState()
+    // Read in the draw phase (graphicsLayer) and in the tap mapping, not during composition.
+    val cropState = viewfinderCrop.collectAsState()
 
     // While the camera rebinds (camera flip, Portrait/Panorama, returning from a Night/HDR
     // burst) PreviewView would freeze or go black. Hold a blurred copy of the last frame and
@@ -1283,7 +1293,8 @@ fun CameraPreview(
                 }
         ) {
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                // Zoom past the camera's maximum: the view is scaled on the GPU, clipped to the viewfinder.
+                modifier = Modifier.fillMaxSize().clipToBounds().graphicsLayer { scaleToCrop(cropState.value) },
                 factory = { context ->
                     PreviewView(context).apply {
                         // TextureView instead of SurfaceView: a SurfaceView's surface is destroyed
@@ -1300,7 +1311,13 @@ fun CameraPreview(
                         val view = this
                         onBindToLifecycle(lifecycleOwner, this.surfaceProvider) { nx, ny, size ->
                             if (view.width > 0 && view.height > 0) {
-                                view.meteringPointFactory.createPoint(nx * view.width, ny * view.height, size)
+                                // Past the camera's maximum zoom the view shows only its center.
+                                val crop = cropState.value
+                                view.meteringPointFactory.createPoint(
+                                    com.fearmikey.camera.domain.model.ExtendedZoom.visibleToFrame(nx, crop) * view.width,
+                                    com.fearmikey.camera.domain.model.ExtendedZoom.visibleToFrame(ny, crop) * view.height,
+                                    size / crop,
+                                )
                             } else null
                         }
                         onPreviewViewReady(this)
@@ -1317,7 +1334,11 @@ fun CameraPreview(
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { alpha = heldAlpha.value }
+                        .clipToBounds()
+                        .graphicsLayer {
+                            alpha = heldAlpha.value
+                            scaleToCrop(cropState.value)
+                        }
                         .blur(heldBlur)
                 )
             }
@@ -1334,6 +1355,7 @@ fun CameraPreview(
                 showGestureFace = showGestureFace,
                 modifier = Modifier.fillMaxSize()
             )
+            ExtendedZoomHint(cropState, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
             viewfinderOverlay()
 
             focusState?.let { focus ->
@@ -1373,6 +1395,50 @@ fun CameraPreview(
         }
     }
 }
+
+/**
+ * A short "hold steady" note when the zoom first passes the camera's own maximum (the rest is a
+ * crop, so every hand tremor is magnified with it). [crop] is CameraViewModel.viewfinderCrop.
+ */
+@Composable
+private fun ExtendedZoomHint(crop: State<Float>, modifier: Modifier = Modifier) {
+    val beyondCamera by remember { derivedStateOf { crop.value > 1.001f } }
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(beyondCamera) {
+        visible = beyondCamera
+        if (beyondCamera) {
+            delay(EXTENDED_ZOOM_HINT_MS.milliseconds)
+            visible = false
+        }
+    }
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        Surface(color = Color.Black.copy(alpha = 0.55f), shape = CircleShape) {
+            Text(
+                text = "Digital zoom: hold steady",
+                color = Color.White,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+/** Scales a viewfinder layer by the crop past the camera's maximum zoom (1 = none). */
+private fun androidx.compose.ui.graphics.GraphicsLayerScope.scaleToCrop(crop: Float) {
+    scaleX = crop
+    scaleY = crop
+}
+
+/** CameraPreview's default [viewfinderCrop]: the camera's own zoom only. */
+private val NoViewfinderCrop: StateFlow<Float> = kotlinx.coroutines.flow.MutableStateFlow(1f)
+
+/** How long [ExtendedZoomHint] stays up. */
+private const val EXTENDED_ZOOM_HINT_MS = 2500L
 
 @Composable
 fun TimerCountdownOverlay(

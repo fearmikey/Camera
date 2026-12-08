@@ -22,7 +22,7 @@ A free and open-source Android camera app with computational photography that ru
 - **Macro focus** mode.
 - **RAW + JPEG** (DNG) capture.
 - **Palm timer**: hold up an open hand next to your face to start a 3-second countdown (no ML models).
-- Zoom buttons that match the phone's actual lenses (e.g. .5 / 1x / 2x / 5x), with smooth glides between them.
+- Zoom buttons that match the phone's actual lenses (e.g. .5 / 1x / 2x / 5x), with smooth glides between them. Photo zooms past the camera's own limit up to 100x (a 30x camera reaches 100x, with a 100x button) by cropping the viewfinder and the photo; Zoom Enhance then works on that crop.
 - Grid overlays (3×3, 4×4, golden ratio), horizon leveler (landscape) and top-down leveler, pinch to zoom with live zoom readout, double-tap to switch camera, volume-key shutter, one-tap flash Auto Night / Auto flash / On / Off.
 - Controls rotate with the device in landscape.
 - **Code scanner** (on-device): QR codes and EAN/UPC barcodes, several at once, outlined live in the viewfinder. Smart actions join Wi-Fi, add contacts or calendar events, write email/SMS, dial or open maps. Can also scan a code from an image.
