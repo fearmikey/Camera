@@ -499,6 +499,20 @@ class CameraViewModel(
 
     private var currentMeteringPointProvider: MeteringPointProvider = { _, _, _ -> null }
 
+    /**
+     * The viewfinder stayed black although CameraX should be streaming (ViewfinderWatchdog):
+     * unbind and bind the camera again, what leaving the app and coming back would do.
+     */
+    fun restartViewfinder() {
+        val state = _uiState.value
+        if (state.isRecording || state.isProcessing || state.isPanoramaCapturing) return
+        val owner = currentLifecycleOwner ?: return
+        val surfaceProvider = currentSurfaceProvider ?: return
+        android.util.Log.w("CameraViewModel", "Viewfinder stalled: restarting the camera")
+        captureEngine.unbind()
+        bindToLifecycle(owner, surfaceProvider, currentMeteringPointProvider)
+    }
+
     fun toggleCamera() {
         val state = _uiState.value
         if (state.isRecording || state.isProcessing || state.isPanoramaCapturing) return
