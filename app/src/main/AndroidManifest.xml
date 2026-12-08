@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.fearmikey.camera">
 
     <uses-permission android:name="android.permission.CAMERA" />
@@ -40,6 +41,28 @@
                 <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+        </activity>
+
+        <!--
+            The camera over the lock screen (power-button double press while locked). Its own
+            activity because showWhenLocked has to be known when the launch is decided: set in
+            onCreate (as MainActivity used to), the system first treated the activity as hidden
+            behind the keyguard and stopped it right after it resumed, and the secure session
+            ends on onStop. Own task, out of recents: it never stacks on the normal camera.
+            Portrait-locked like MainActivity (same layout; its lint findings are the known ones).
+        -->
+        <activity
+            android:name=".SecureCameraActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Camera.Viewfinder"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.fearmikey.camera.secure"
+            android:clearTaskOnLaunch="true"
+            tools:ignore="LockedOrientationActivity,DiscouragedApi">
             <intent-filter>
                 <action android:name="android.media.action.STILL_IMAGE_CAMERA_SECURE" />
                 <category android:name="android.intent.category.DEFAULT" />

@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.SensorManager
 import android.os.Bundle
-import android.provider.MediaStore
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -146,10 +145,12 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.math.abs
 
-class MainActivity : ComponentActivity() {
+open class MainActivity : ComponentActivity() {
     private lateinit var viewModel: CameraViewModel
     private lateinit var locationProvider: DeviceLocationProvider
     private var isSecureCamera = false
+    /** The secure camera has had the window focus (see SecureLaunch.finishOnStop). */
+    private var secureCameraShown = false
 
     /** Feeds device rotation to the engine so captures are upright while the UI stays portrait. */
     private val orientationListener by lazy {
@@ -186,10 +187,10 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         
-        // Only the *_SECURE actions come from the lock screen. Plain STILL_IMAGE_CAMERA is what the
+        // Only the *_SECURE actions come from the lock screen (they go to SecureCameraActivity,
+        // which the manifest lets in over the keyguard). Plain STILL_IMAGE_CAMERA is what the
         // power-button gesture sends while unlocked and must open the normal, unrestricted camera.
-        if ((intent.action == MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE) ||
-            (intent.action == "android.media.action.IMAGE_CAPTURE_SECURE")) {
+        if (com.fearmikey.camera.domain.model.SecureLaunch.isSecure(intent.action, this is SecureCameraActivity)) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
             isSecureCamera = true
@@ -260,10 +261,17 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) secureCameraShown = true
+    }
+
     override fun onStop() {
         super.onStop()
         if (::viewModel.isInitialized) viewModel.onStop()
-        if (isSecureCamera) {
+        // Over the lock screen the session ends when the camera leaves the screen, but not on a
+        // stop that comes before it was ever shown (the launch over the keyguard settling).
+        if (com.fearmikey.camera.domain.model.SecureLaunch.finishOnStop(isSecureCamera, secureCameraShown)) {
             finish()
         }
     }
