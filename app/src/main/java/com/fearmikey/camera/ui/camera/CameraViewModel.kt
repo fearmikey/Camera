@@ -295,6 +295,11 @@ class CameraViewModel(
                 showSlowMotionHint()
             }
         }
+        // What Astro can do on this lens (also read off the main thread).
+        viewModelScope.launch {
+            val astroCaps = withContext(Dispatchers.Default) { runCatching { captureEngine.getAstroCapabilities() }.getOrNull() }
+            if (astroCaps != _uiState.value.astroCapabilities) _uiState.update { it.copy(astroCapabilities = astroCaps) }
+        }
         if (pendingDefaultZoom && capabilities != null) {
             pendingDefaultZoom = false
             applyZoom(zoomPolicy().defaultRatio)
@@ -389,6 +394,8 @@ class CameraViewModel(
      * the mode's starting zoom instead (what the engine reapplies when the camera reopens).
      */
     fun onStop() {
+        // The camera is taken away in the background: end an Astro session cleanly (its frames stay).
+        stopAstroSession()
         zoomJob?.cancel()
         zoomJob = null
         _zoomState.update { it.copy(target = null) }
@@ -471,7 +478,7 @@ class CameraViewModel(
     fun setShowSettingsSheet(show: Boolean) {
         // Settings can rebind the camera, which would end a recording or a sweep.
         val state = _uiState.value
-        if (show && (state.isRecording || state.isPanoramaCapturing)) return
+        if (show && (state.isRecording || state.isPanoramaCapturing || state.astroSession != null)) return
         _uiState.update { it.copy(showSettingsSheet = show) }
     }
 
@@ -515,7 +522,7 @@ class CameraViewModel(
 
     fun toggleCamera() {
         val state = _uiState.value
-        if (state.isRecording || state.isProcessing || state.isPanoramaCapturing) return
+        if (state.isRecording || state.isProcessing || state.isPanoramaCapturing || state.astroSession != null) return
         val nextIsFront = !_uiState.value.isFrontCamera
         zoomJob?.cancel()
         zoomJob = null
@@ -555,6 +562,7 @@ class CameraViewModel(
     fun onBack() {
         val state = _uiState.value
         when {
+            state.astroSession != null -> stopAstroSession()
             state.timerCountdown != null -> cancelTimer()
             state.isProMode -> setProModeEnabled(false)
             state.isRecording -> stopVideo()
@@ -569,12 +577,12 @@ class CameraViewModel(
     /** Back has something to do here (see [onBack]); false only when idle in Photo, where it leaves. */
     fun handlesBack(state: CameraUiState): Boolean =
         state.timerCountdown != null || state.isProMode || state.isRecording || state.isPanoramaCapturing ||
-            state.isSlowCapture || state.currentMode != CameraMode.PHOTO
+            state.isSlowCapture || state.astroSession != null || state.currentMode != CameraMode.PHOTO
 
     private fun switchCaptureType(type: CaptureType, nextMode: CameraMode) {
         val state = _uiState.value
         // A slow capture has taken the camera from CameraX; a mode change would rebind under it.
-        if (state.isRecording || state.isPanoramaCapturing || state.isSlowCapture) return
+        if (state.isRecording || state.isPanoramaCapturing || state.isSlowCapture || state.astroSession != null) return
         if (state.captureType == type && state.currentMode == nextMode) return
         if (nextMode in CameraModes.photo) lastPhotoMode = nextMode
         _uiState.update {
@@ -591,7 +599,9 @@ class CameraViewModel(
     }
 
     fun setMode(mode: CameraMode) {
-        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing || _uiState.value.isSlowCapture) return
+        if (_uiState.value.isRecording || _uiState.value.isPanoramaCapturing || _uiState.value.isSlowCapture ||
+            _uiState.value.astroSession != null
+        ) return
         val previous = _uiState.value.currentMode
         if (mode == previous) return
         if (mode in CameraModes.photo) lastPhotoMode = mode
@@ -691,6 +701,11 @@ class CameraViewModel(
     private var pendingDefaultZoom = true
 
     fun takePicture() {
+        // The shutter (or volume key) ends a running Astro session.
+        if (_uiState.value.astroSession != null) {
+            stopAstroSession()
+            return
+        }
         if (timerJob != null) {
             cancelTimer()
             return
@@ -742,6 +757,10 @@ class CameraViewModel(
             handlePanoramaCapture()
             return
         }
+        if (_uiState.value.currentMode == CameraMode.ASTRO) {
+            startAstroSession()
+            return
+        }
 
         // One capture at a time (shutter, volume key, palm timer).
         if (_uiState.value.isProcessing) return
@@ -783,6 +802,78 @@ class CameraViewModel(
                 showMessage("Capture failed")
             }
         )
+    }
+
+    // ---------------------------------------------------------------------
+    // Astro
+    // ---------------------------------------------------------------------
+
+    /** Saves the Astro settings (clamped to what the lens can do, when known). */
+    fun updateAstroConfig(config: AstroConfig) {
+        val caps = _uiState.value.astroCapabilities
+        val next = caps?.let { config.clampedTo(it).copy(saveRaw = config.saveRaw) } ?: config
+        // Optimistic, so dials follow the finger without waiting for DataStore.
+        _uiState.update { it.copy(userPreferences = it.userPreferences.copy(astro = next)) }
+        viewModelScope.launch { userPreferencesRepository.updateAstroConfig(next) }
+    }
+
+    private fun startAstroSession() {
+        val state = _uiState.value
+        if (state.astroSession != null || state.isProcessing) return
+        val caps = state.astroCapabilities
+        if (caps == null) {
+            showMessage("Camera not ready yet")
+            return
+        }
+        if (!caps.manualSensor) {
+            showMessage("This camera doesn't allow manual exposure", durationMs = 4000)
+            return
+        }
+        val config = state.userPreferences.astro.clampedTo(caps)
+        releaseFocus()
+        _uiState.update {
+            it.copy(
+                astroSession = AstroSessionState(
+                    config,
+                    startedAtElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                    extendedExposure = caps.isExtended(config.shutterNs),
+                )
+            )
+        }
+        captureEngine.playShutterSound()
+        captureEngine.startAstro(config) { event -> onAstroEvent(event) }
+    }
+
+    /** Ends the session after the frames taken so far (the exposure in progress is dropped). */
+    fun stopAstroSession() {
+        val session = _uiState.value.astroSession ?: return
+        if (session.phase == AstroPhase.STOPPING) return
+        _uiState.update { it.copy(astroSession = it.astroSession?.copy(phase = AstroPhase.STOPPING)) }
+        captureEngine.stopAstro()
+    }
+
+    private fun onAstroEvent(event: AstroEvent) {
+        if (event is AstroEvent.Finished) {
+            _uiState.update { it.copy(astroSession = null) }
+            val n = event.framesSaved
+            val frames = if (n == 1) "1 frame" else "$n frames"
+            val error = event.error
+            when {
+                error != null && n > 0 -> showMessage("Stopped: ${error.message}. $frames saved in ${event.folder}", 6000)
+                error != null -> showMessage(error.message ?: "Astro session failed", 5000)
+                n > 0 -> showMessage("$frames saved in ${event.folder}", 4000)
+            }
+            if (n > 0) viewModelScope.launch {
+                delay(500.milliseconds)
+                refreshThumbnail()
+            }
+            return
+        }
+        _uiState.update { state ->
+            val s = state.astroSession ?: return@update state
+            val next = state.copy(astroSession = s.after(event))
+            if (event is AstroEvent.Saved) next.copy(lastCapturedUri = event.uri.toUri()) else next
+        }
     }
 
     private fun handlePanoramaCapture() {

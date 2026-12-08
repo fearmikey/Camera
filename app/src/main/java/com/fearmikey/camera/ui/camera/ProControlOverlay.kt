@@ -401,7 +401,7 @@ private fun LogDial(
  * under a fixed center mark: drag left to increase.
  */
 @Composable
-private fun ProDial(
+internal fun ProDial(
     valueText: String,
     /** 0..1 along the ruler. */
     position: Float,
@@ -545,13 +545,13 @@ private fun DialRuler(
 }
 
 @Composable
-private fun DialIcon(icon: ImageVector) {
+internal fun DialIcon(icon: ImageVector) {
     Icon(icon, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(22.dp))
 }
 
 /** Circled "A": returns the control to automatic. */
 @Composable
-private fun AutoButton(selected: Boolean, onClick: () -> Unit) {
+internal fun AutoButton(selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .size(30.dp)

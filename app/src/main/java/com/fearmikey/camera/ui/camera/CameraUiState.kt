@@ -116,6 +116,10 @@ data class CameraUiState(
     val isScanningImage: Boolean = false,
     /** Slow-motion capture rates of the current camera (CaptureEngine.getSlowMotionFrameRates); empty = none. */
     val slowMotionRates: List<Int> = emptyList(),
+    /** What Astro mode can do on the current lens (CaptureEngine.getAstroCapabilities); null until known. */
+    val astroCapabilities: com.fearmikey.camera.domain.model.AstroCapabilities? = null,
+    /** The running Astro session; null when none. The camera (and mode changes) are locked while set. */
+    val astroSession: com.fearmikey.camera.domain.model.AstroSessionState? = null,
 ) {
     /**
      * What the current mode, camera and settings support, and which pipeline the next shot
