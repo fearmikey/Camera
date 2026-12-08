@@ -56,6 +56,16 @@ object NativeVisionBridge {
     // model is loaded or a step fails ([out] may then be half written).
     external fun nativeZoomEnhance(src: Bitmap, inputWidth: Int, inputHeight: Int, denoise: Float, out: Bitmap): Boolean
 
+    // Zoom Enhance backends (ZoomEnhanceBackend ids; zoom::probeBackend): {ok (0/1), ms, cpuMs,
+    // maxDiff, meanDiff} for one test tile on [backend] vs the CPU. Needs the model loaded.
+    external fun nativeZoomEnhanceProbe(backend: Int): FloatArray
+
+    // The backend nativeZoomEnhance tries first (the CPU redoes a photo if it fails).
+    external fun nativeZoomEnhanceSetBackend(backend: Int)
+
+    // The last nativeZoomEnhance run: {backend id it ran on, 1 if the chosen one failed}.
+    external fun nativeZoomEnhanceLastRun(): IntArray
+
     // Portrait's live viewfinder blur: fills [overlay] (same size as the small upright [frame])
     // with the blurred background, alpha = background share (feathered), premultiplied, to be
     // drawn over the camera preview. With [farness] (the farness part of

@@ -21,6 +21,10 @@ local.properties
 /tools/portrait-harness/build/
 /tools/portrait-harness/out/
 /tools/portrait-harness/photos/
+# Zoom Enhance host harness: build output, results and local test photos
+/tools/zoom-enhance/harness/build/
+/tools/zoom-enhance/harness/out/
+/tools/zoom-enhance/harness/photos/
 # HDR host harness: build output, results and local test brackets
 /tools/hdr-harness/build/
 /tools/hdr-harness/out/

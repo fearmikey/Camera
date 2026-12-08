@@ -1218,7 +1218,10 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameM
 // Zoom Enhance (ZoomEnhanceNet.cpp, ONNX Runtime)
 // ===========================================================================
 
-// The model arrives as a direct ByteBuffer; ONNX Runtime copies what it keeps.
+// The last nativeZoomEnhance run (enhancements run one at a time, from one queue).
+static zoom::Stats gZoomLastRun;
+
+// The model arrives as a direct ByteBuffer; ZoomEnhanceNet copies it.
 JNIEXPORT jboolean JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeLoadZoomEnhanceModel(
         JNIEnv* env, jobject, jobject model) {
@@ -1244,14 +1247,55 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomEn
     if (!source.ok() || !target.ok()) return JNI_FALSE;
     zoom::Stats stats;
     const bool ok = zoom::enhance(source.mat(), cv::Size(inputWidth, inputHeight), denoise, target.mat(), &stats);
+    gZoomLastRun = stats;
     if (ok) {
-        LOGI("Zoom Enhance: %dx%d -> %dx%d (input %dx%d, denoise %.2f): %d tiles, network %.0f ms, total %.0f ms",
+        LOGI("Zoom Enhance: %dx%d -> %dx%d (input %dx%d, denoise %.2f): %d tiles on %s%s, network %.0f ms, total %.0f ms",
              source.mat().cols, source.mat().rows, target.mat().cols, target.mat().rows, inputWidth, inputHeight,
-             denoise, stats.tiles, stats.networkMs, stats.totalMs);
+             denoise, stats.tiles, zoom::backendName(stats.backend),
+             stats.fellBack ? " (the chosen backend failed)" : "", stats.networkMs, stats.totalMs);
     } else {
         LOGE("Zoom Enhance failed (model loaded: %d)", zoom::enhanceModelLoaded() ? 1 : 0);
     }
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+static bool zoomBackendFromId(jint id, zoom::Backend& backend) {
+    if (id < 0 || id >= zoom::kBackendCount) return false;
+    backend = static_cast<zoom::Backend>(id);
+    return true;
+}
+
+// {ok, ms, cpuMs, maxDiff, meanDiff}; see zoom::probeBackend.
+JNIEXPORT jfloatArray JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomEnhanceProbe(
+        JNIEnv* env, jobject, jint backendId) {
+    zoom::Probe probe;
+    zoom::Backend backend = zoom::Backend::Cpu;
+    if (zoomBackendFromId(backendId, backend)) probe = zoom::probeBackend(backend);
+    LOGI("Zoom Enhance probe %s: %s, %.0f ms (CPU %.0f ms), max diff %.4f, mean diff %.5f", zoom::backendName(backend),
+         probe.ok ? "ran" : "unavailable", probe.ms, probe.cpuMs, probe.maxDiff, probe.meanDiff);
+    const jfloat values[5] = {probe.ok ? 1.f : 0.f, static_cast<jfloat>(probe.ms), static_cast<jfloat>(probe.cpuMs),
+                              probe.maxDiff, probe.meanDiff};
+    jfloatArray result = env->NewFloatArray(5);
+    if (result) env->SetFloatArrayRegion(result, 0, 5, values);
+    return result;
+}
+
+JNIEXPORT void JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomEnhanceSetBackend(
+        JNIEnv*, jobject, jint backendId) {
+    zoom::Backend backend = zoom::Backend::Cpu;
+    if (zoomBackendFromId(backendId, backend)) zoom::setBackend(backend);
+}
+
+// {backend id, fellBack} of the last nativeZoomEnhance call.
+JNIEXPORT jintArray JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomEnhanceLastRun(JNIEnv* env, jobject) {
+    const zoom::Stats stats = gZoomLastRun;
+    const jint values[2] = {static_cast<jint>(stats.backend), stats.fellBack ? 1 : 0};
+    jintArray result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, values);
+    return result;
 }
 
 JNIEXPORT jint JNICALL

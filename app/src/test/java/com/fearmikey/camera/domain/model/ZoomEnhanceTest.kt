@@ -71,10 +71,11 @@ class ZoomEnhanceTest {
         fun denoise(setting: ZoomEnhanceDenoise, iso: Int?) =
             ZoomEnhance.plan(4000, 3000, 10f, pixelRearStops, ZoomEnhanceDetail.FAST, setting, iso, flagship)!!.denoise
         assertEquals(0f, denoise(ZoomEnhanceDenoise.LOW, 3200), 0.001f)
-        assertEquals(1f, denoise(ZoomEnhanceDenoise.HIGH, 50), 0.001f)
-        assertEquals(0.25f, denoise(ZoomEnhanceDenoise.AUTO, 100), 0.001f)
-        assertEquals(0.5f, denoise(ZoomEnhanceDenoise.AUTO, 640), 0.001f)
-        assertEquals(0.85f, denoise(ZoomEnhanceDenoise.AUTO, 1600), 0.001f)
-        assertEquals(0.5f, denoise(ZoomEnhanceDenoise.AUTO, null), 0.001f)
+        assertEquals(0.25f, denoise(ZoomEnhanceDenoise.MEDIUM, 3200), 0.001f)
+        assertEquals(0.5f, denoise(ZoomEnhanceDenoise.HIGH, 50), 0.001f)
+        assertEquals(0.05f, denoise(ZoomEnhanceDenoise.AUTO, 100), 0.001f)
+        assertEquals(0.25f, denoise(ZoomEnhanceDenoise.AUTO, 640), 0.001f)
+        assertEquals(0.5f, denoise(ZoomEnhanceDenoise.AUTO, 1600), 0.001f)
+        assertEquals(0.25f, denoise(ZoomEnhanceDenoise.AUTO, null), 0.001f)
     }
 }

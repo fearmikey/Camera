@@ -7,7 +7,8 @@ import kotlin.math.sqrt
 
 /**
  * Zoom Enhance detail level: how many pixels the upscaler gets as input (its run time grows
- * with that, about 22 s per megapixel on a Pixel 10 Pro XL's CPU). Persisted by name.
+ * with that: estimated at about 19 s per megapixel on a Pixel 10 Pro XL's CPU, less where its
+ * GPU or NPU takes over, see ZoomEnhanceBackends). Persisted by name.
  */
 enum class ZoomEnhanceDetail(val label: String, val inputPixels: Long) {
     /** Picked from the phone's memory, cores and media performance class ([ZoomEnhance.autoDetail]). */
@@ -24,13 +25,18 @@ enum class ZoomEnhanceDetail(val label: String, val inputPixels: Long) {
 /**
  * Zoom Enhance denoise: the blend between Real-ESRGAN's weak-denoise (0, keeps grain and fine
  * texture) and strong-denoise (1, smoother) weights. Persisted by name.
+ *
+ * The strong weights paint flat patches over grass and leaves and draw darker rims at edges:
+ * on simulated 4x zoom crops (tools/zoom-enhance/harness) LPIPS was best at 0-0.1 for clean
+ * input, 0.25 for moderate noise and 0.5 for heavy noise, and above 0.5 was worse at every
+ * noise level tested, so High stops at 0.5.
  */
 enum class ZoomEnhanceDenoise(val label: String, val strength: Float) {
     /** Follows the shot's ISO ([ZoomEnhance.autoDenoise]). */
     AUTO("Auto", Float.NaN),
     LOW("Low", 0f),
-    MEDIUM("Medium", 0.5f),
-    HIGH("High", 1f),
+    MEDIUM("Medium", 0.25f),
+    HIGH("High", 0.5f),
 }
 
 /** What [ZoomEnhance.autoDetail] looks at; read from the system by the data layer. */
@@ -101,13 +107,13 @@ object ZoomEnhance {
     /**
      * Denoise strength for a shot at [iso] (the viewfinder's sensitivity when the shutter was
      * pressed, post-RAW boost included; null when unknown): clean daylight shots keep their
-     * texture, noisy ones get the smoother weights.
+     * texture, noisy ones get the smoother weights (see [ZoomEnhanceDenoise] for the levels).
      */
     fun autoDenoise(iso: Int?): Float = when {
-        iso == null -> 0.5f
-        iso <= 200 -> 0.25f
-        iso <= 800 -> 0.5f
-        else -> 0.85f
+        iso == null -> 0.25f
+        iso <= 200 -> 0.05f
+        iso <= 800 -> 0.25f
+        else -> 0.5f
     }
 
     /**
