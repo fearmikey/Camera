@@ -518,7 +518,9 @@ fun CameraScreen(
                     // Camera2 recordings and Night bursts release CameraX: their own live view
                     // replaces the PreviewView. One call site, so switching between these modes
                     // keeps the same TextureView (and the target the engine holds).
-                    val camera2Video = CameraModes.isCamera2Video(uiState.currentMode)
+                    // Video on a lens without CameraX recorder profiles records through Camera2 too.
+                    val lensVideo = uiState.currentMode == CameraMode.VIDEO && uiState.videoViaCamera2
+                    val camera2Video = CameraModes.isCamera2Video(uiState.currentMode) || lensVideo
                     // Wherever the next shot can be a Night capture (the view must exist before it starts).
                     val nightLiveView = uiState.currentMode == CameraMode.NIGHT_SIGHT ||
                         uiState.modeCaps.effectiveLightMode == LightMode.AUTO_NIGHT_SIGHT || uiState.isHoldStillCapture
@@ -531,6 +533,7 @@ fun CameraScreen(
                             fallbackText = when {
                                 !camera2Video -> null
                                 timeLapse -> "Recording time lapse\nKeep the phone steady"
+                                lensVideo -> "Recording"
                                 else -> "Recording slow motion"
                             },
                             hint = if (timeLapse) "Keep the phone steady" else null,
@@ -798,6 +801,11 @@ fun CameraScreen(
                 },
                 onPortraitApertureChange = { viewModel.updatePortraitAperture(it) },
                 zoomLabelScale = uiState.zoomLabelScale,
+                // Rear lenses outside the default camera: one row for lenses and zoom presets.
+                // While recording the lens can't change, so the open camera's presets show.
+                lensRow = uiState.lensRow.takeIf { !uiState.isRecording }.orEmpty(),
+                activeLensId = uiState.rearLensId,
+                onLensEntry = { viewModel.selectLensEntry(it) },
                 orientation = orientation,
                 overrideContent = if (uiState.isHoldStillCapture) {
                     // Night capture: the countdown dial takes the zoom row's place.
@@ -1813,6 +1821,11 @@ fun ViewfinderZoomControls(
     onPortraitApertureChange: (Float) -> Unit = {},
     /** CameraUiState.zoomLabelScale. */
     zoomLabelScale: Float = 1f,
+    /** CameraUiState.lensRow: when not empty, LensZoomSwitcher replaces the zoom presets. */
+    lensRow: List<com.fearmikey.camera.domain.model.LensRow.Entry> = emptyList(),
+    /** CameraUiState.rearLensId (the open extra lens; null = the default camera). */
+    activeLensId: String? = null,
+    onLensEntry: (com.fearmikey.camera.domain.model.LensRow.Entry) -> Unit = {},
     /** Device orientation (0/90/180/270): the preset labels turn upright. */
     orientation: Int = 0,
     /** Shown instead of the zoom row (the open manual-controls dial). */
@@ -1847,14 +1860,25 @@ fun ViewfinderZoomControls(
                     onApertureChange = { if (visible) onPortraitApertureChange(it) },
                 )
             }
-            ZoomSwitcher(
-                currentZoom = zoomLevel(),
-                zoomPresets = zoomPresets,
-                onZoomSelected = { if (visible) onZoomChanged(it) },
-                targetZoom = zoomTarget(),
-                labelScale = zoomLabelScale,
-                labelRotation = { labelRotation },
-            )
+            if (lensRow.isNotEmpty()) {
+                com.fearmikey.camera.ui.camera.LensZoomSwitcher(
+                    entries = lensRow,
+                    activeLensId = activeLensId,
+                    currentZoom = zoomLevel(),
+                    onSelect = { if (visible) onLensEntry(it) },
+                    targetZoom = zoomTarget(),
+                    labelRotation = { labelRotation },
+                )
+            } else {
+                ZoomSwitcher(
+                    currentZoom = zoomLevel(),
+                    zoomPresets = zoomPresets,
+                    onZoomSelected = { if (visible) onZoomChanged(it) },
+                    targetZoom = zoomTarget(),
+                    labelScale = zoomLabelScale,
+                    labelRotation = { labelRotation },
+                )
+            }
         }
     }
 }

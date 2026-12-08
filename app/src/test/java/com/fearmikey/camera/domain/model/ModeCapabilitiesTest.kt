@@ -188,4 +188,22 @@ class ModeCapabilitiesTest {
         // Auto Night only takes over in the dark; the switch doesn't flicker with the light.
         assertTrue(caps(CameraMode.PHOTO, UserPreferences(lightMode = LightMode.AUTO_NIGHT_SIGHT), dark = true).zoomEnhanceApplies)
     }
+
+    @Test
+    fun videoOnALensWithoutCameraXProfilesRecordsLikeTimeLapse() {
+        val cameraX = caps(CameraMode.VIDEO)
+        assertTrue(cameraX.supportsVideoSnapshot)
+        assertTrue(cameraX.supportsZoomWhileRecording)
+        assertTrue(cameraX.supportsManualControls)
+        val camera2 = ModeCapabilities.forMode(CameraMode.VIDEO, false, UserPreferences(), videoViaCamera2 = true)
+        assertEquals(CapturePipeline.VIDEO, camera2.pipeline)
+        assertFalse(camera2.supportsVideoSnapshot)
+        assertFalse(camera2.supportsZoomWhileRecording)
+        assertFalse(camera2.supportsManualControls)
+        assertTrue(camera2.offersAdjustments) // exposure compensation still applies
+        assertTrue(camera2.showsVideoQualitySettings)
+        // Only Video is affected: photo modes on that lens keep everything.
+        val photo = ModeCapabilities.forMode(CameraMode.PHOTO, false, UserPreferences(), videoViaCamera2 = true)
+        assertEquals(caps(CameraMode.PHOTO), photo)
+    }
 }

@@ -123,8 +123,8 @@ class Camera2Provider(
     @Volatile private var recordingPreview: RecordingPreviewTarget? = null
     /** Slow-motion configurations per camera id (static characteristics). */
     private val highSpeedConfigCache = java.util.concurrent.ConcurrentHashMap<String, List<HighSpeedConfig>>()
-    /** getSlowMotionFrameRates per facing (true = front). */
-    private val slowMotionRatesCache = java.util.concurrent.ConcurrentHashMap<Boolean, List<Int>>()
+    /** getSlowMotionFrameRates per facing and chosen lens ("front", "back", or a LensSelectors id). */
+    private val slowMotionRatesCache = java.util.concurrent.ConcurrentHashMap<String, List<Int>>()
 
     private fun startBackgroundThread() {
         if (backgroundThread == null) {
@@ -1492,9 +1492,11 @@ class Camera2Provider(
             return
         }
         val timeLapse = currentMode == CameraMode.TIME_LAPSE
+        // Plain video reaches Camera2 only for a lens CameraX can't record from (no profiles).
+        val lensVideo = currentMode == CameraMode.VIDEO
         handler.post {
             val token = ++recordingToken
-            val cameraId = if (timeLapse) findCameraId(currentCameraSelector) else findHighSpeedCamera()
+            val cameraId = if (timeLapse || lensVideo) findCameraId(currentCameraSelector) else findHighSpeedCamera()
             if (cameraId == null) {
                 onError(
                     IllegalStateException(
@@ -1515,6 +1517,7 @@ class Camera2Provider(
                         if (cameraDevice == camera) cameraDevice = null
                     }
                     timeLapse -> setupTimeLapseRecording(camera, token, onSuccess, onError)
+                    lensVideo -> setupLensVideoRecording(camera, token, onSuccess, onError)
                     else -> setupHighSpeedRecording(camera, token, onSuccess, onError)
                 }
             }, { e ->
@@ -1526,8 +1529,13 @@ class Camera2Provider(
         }
     }
 
-    /** MediaRecorder writing silent H.264 at 30 fps into a new pending MediaStore video. */
-    private fun prepareRecorder(prefix: String, chars: CameraCharacteristics, configure: MediaRecorder.() -> Unit): MediaRecorder {
+    /** MediaRecorder writing H.264 at 30 fps (silent unless [withAudio]) into a new pending MediaStore video. */
+    private fun prepareRecorder(
+        prefix: String,
+        chars: CameraCharacteristics,
+        withAudio: Boolean = false,
+        configure: MediaRecorder.() -> Unit,
+    ): MediaRecorder {
         val resolver = context.contentResolver
         val values = mediaSaver.newVideoValues(prefix).apply { put(MediaStore.MediaColumns.IS_PENDING, 1) }
         val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
@@ -1537,9 +1545,17 @@ class Camera2Provider(
         slowMoPfd = pfd
         return MediaRecorder(context).apply {
             mediaRecorder = this
+            // Sources come before the output format, encoders after it.
+            if (withAudio) setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            if (withAudio) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(LENS_VIDEO_AUDIO_BIT_RATE)
+                setAudioSamplingRate(LENS_VIDEO_AUDIO_SAMPLE_RATE)
+                setAudioChannels(2)
+            }
             setVideoFrameRate(SlowMotion.PLAYBACK_FPS)
             setOrientationHint(outputRotation(chars))
             locationProvider()?.let { setLocation(it.latitude.toFloat(), it.longitude.toFloat()) }
@@ -1650,6 +1666,56 @@ class Camera2Provider(
                     applyTorch(this, chars)
                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                     set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                }.build()
+                session.setRepeatingRequest(request, null, backgroundHandler)
+            }
+        } catch (e: Exception) {
+            abortSlowMo()
+            onError(e)
+        }
+    }
+
+    /**
+     * Ordinary video from a lens CameraX has no recorder profiles for (issue #19; adapted from
+     * @theogatsios's fork, commit 71d78c2b): 30 fps H.264 with sound when allowed, at the chosen
+     * resolution (4K or 1080p, 16:9, or the largest 16:9 size below it the lens offers),
+     * stabilization as set. The zoom is fixed for the recording.
+     */
+    private fun setupLensVideoRecording(camera: CameraDevice, token: Int, onSuccess: () -> Unit, onError: (Exception) -> Unit) {
+        try {
+            val chars = characteristics(camera)
+            val maxWidth = if (currentPrefs.videoResolution == com.fearmikey.camera.domain.model.VideoResolution.RES_4K) 3840 else 1920
+            val size = chars[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP]
+                ?.getOutputSizes(MediaRecorder::class.java)
+                ?.filter { it.width <= maxWidth && it.width * 9 == it.height * 16 }
+                ?.maxByOrNull { it.width * it.height }
+                ?: Size(1920, 1080)
+            val fpsRange = chars[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]
+                ?.filter { it.upper == 30 }?.maxByOrNull { it.lower } ?: Range(30, 30)
+            val withAudio = currentPrefs.recordAudio &&
+                ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            Log.i(TAG, "Lens video on ${camera.id}: ${size.width}x${size.height} at $fpsRange, audio $withAudio")
+
+            val recorder = prepareRecorder("VID", chars, withAudio) {
+                setVideoEncodingBitRate(if (size.width >= 3840) 40_000_000 else 16_000_000)
+                setVideoSize(size.width, size.height)
+            }
+            val preview = attachRecordingPreview(size, chars)
+            startRecordingSession(
+                camera, token, recorder, recorder.surface, preview, SessionConfiguration.SESSION_REGULAR,
+                "Lens video", onSuccess, onError,
+            ) { session, targets ->
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    targets.forEach { addTarget(it) }
+                    applyCommon(this)
+                    applyTorch(this, chars)
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                    set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        if (currentPrefs.videoStabilization) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                    )
                 }.build()
                 session.setRepeatingRequest(request, null, backgroundHandler)
             }
@@ -1775,8 +1841,8 @@ class Camera2Provider(
      * each) and the answer never changes, while this is asked after every rebind.
      */
     override fun getSlowMotionFrameRates(): List<Int> {
-        val front = isFrontCamera
-        return slowMotionRatesCache.getOrPut(front) {
+        val key = if (isFrontCamera) "front" else LensSelectors.idOf(currentCameraSelector) ?: "back"
+        return slowMotionRatesCache.getOrPut(key) {
             val id = findHighSpeedCamera() ?: return@getOrPut emptyList()
             SlowMotion.rates(highSpeedConfigs(id, cameraManager.getCameraCharacteristics(id)))
         }
@@ -1829,6 +1895,16 @@ class Camera2Provider(
             }
         }
     }
+
+    /** Scanned once: the answer never changes while the app runs. */
+    private val rearLensScan: List<com.fearmikey.camera.domain.model.RearLens> by lazy {
+        findMainCameraId(CameraSelector.DEFAULT_BACK_CAMERA)?.let { LensCatalog.extraLenses(cameraManager, it) }.orEmpty()
+    }
+
+    override fun getRearLenses(): List<com.fearmikey.camera.domain.model.RearLens> = rearLensScan
+
+    // CameraXProvider decides this (HybridCaptureEngine asks it); Camera2 records whatever it is given.
+    override val videoNeedsCamera2: Boolean get() = false
 
     override fun captureVideoSnapshot(onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
         onError(UnsupportedOperationException("Video snapshot not supported during slow motion"))
@@ -1893,6 +1969,13 @@ class Camera2Provider(
     }
 
     private fun findCameraId(selector: CameraSelector): String? {
+        // A rear lens outside the default camera, chosen in the lens row (LensSelectors).
+        LensSelectors.idOf(selector)?.let { return it }
+        return findMainCameraId(selector)
+    }
+
+    /** The default camera facing [selector]'s way (CameraX's DEFAULT_*_CAMERA), whatever lens is chosen. */
+    private fun findMainCameraId(selector: CameraSelector): String? {
         val lensFacing = if (selector == CameraSelector.DEFAULT_FRONT_CAMERA) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
@@ -2047,6 +2130,8 @@ class Camera2Provider(
         const val HANDHELD_MIN_EXPOSURE_NS = 33_000_000L // never cap below 1/30 s, even zoomed in
         const val MAX_PLAN_GAIN = 4.0 // Long exposure: brightness the sensor couldn't reach, applied in the merge
         const val HDR_MAX_EXPOSURE_NS = 250_000_000L
+        const val LENS_VIDEO_AUDIO_BIT_RATE = 192_000
+        const val LENS_VIDEO_AUDIO_SAMPLE_RATE = 48_000
         /** Warm-up ends this long after its limit even if no frame result ever arrives (CamX). */
         const val WARMUP_GRACE_MS = 300L
         const val CAPTURE_TIMEOUT_MS = 30_000L // up to 32 full-resolution frames + merge on slow phones
