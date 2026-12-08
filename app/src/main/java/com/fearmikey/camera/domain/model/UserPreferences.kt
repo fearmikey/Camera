@@ -35,6 +35,8 @@ data class UserPreferences(
     val portraitKeepOriginal: Boolean = true,
     /** Slow-motion capture rate (fps); the closest rate the camera offers is used (see [SlowMotion]). */
     val slowMotionFps: Int = SlowMotion.DEFAULT_FPS,
+    /** Look of saved scans (Scan mode), the last one chosen in the review. */
+    val scanFilter: ScanFilter = ScanFilter.AUTO,
     /** Zoom Enhance: AI-upscaled copies of 12 MP photos taken far past a lens (see [ZoomEnhance]). */
     val zoomEnhance: Boolean = false,
     val zoomEnhanceDetail: ZoomEnhanceDetail = ZoomEnhanceDetail.AUTO,

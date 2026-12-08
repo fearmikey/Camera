@@ -16,6 +16,8 @@ enum class CapturePipeline(
     // Blurred and saved in the background once the frame is captured: no overlay, the shutter stays free.
     PORTRAIT(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     PANORAMA(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
+    /** CameraX still kept in memory, flattened and shown for review (CaptureEngine.captureDocument). */
+    SCAN(usesCamera2 = false, reportsProgress = false, showsProcessingOverlay = false),
     // Night has its own viewfinder UI instead of the overlay (see [showsHoldStillUi]).
     NIGHT(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = false),
     LONG_EXPOSURE(usesCamera2 = true, reportsProgress = true, showsProcessingOverlay = true),
@@ -129,7 +131,7 @@ data class ModeCapabilities(
                 !rear -> emptyList()
                 CameraModes.isVideo(mode) -> listOf(LightMode.NONE, LightMode.FLASH)
                 mode == CameraMode.PHOTO && staticPipeline != CapturePipeline.RAW_STILL -> LightMode.entries.toList()
-                mode == CameraMode.PORTRAIT -> listOf(LightMode.NONE, LightMode.AUTO_FLASH, LightMode.FLASH)
+                mode == CameraMode.PORTRAIT || mode == CameraMode.SCAN -> listOf(LightMode.NONE, LightMode.AUTO_FLASH, LightMode.FLASH)
                 else -> emptyList()
             }
             val effectiveLightMode = when {
@@ -183,6 +185,7 @@ data class ModeCapabilities(
             CameraMode.LONG_EXPOSURE -> CapturePipeline.LONG_EXPOSURE
             CameraMode.PORTRAIT -> CapturePipeline.PORTRAIT
             CameraMode.PANORAMA -> CapturePipeline.PANORAMA
+            CameraMode.SCAN -> CapturePipeline.SCAN
             CameraMode.VIDEO -> CapturePipeline.VIDEO
             CameraMode.SLOW_MO -> CapturePipeline.SLOW_MO
             CameraMode.TIME_LAPSE -> CapturePipeline.TIME_LAPSE

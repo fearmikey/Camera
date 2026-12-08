@@ -8,6 +8,8 @@ enum class CameraMode {
     SLOW_MO,
     PORTRAIT,
     PANORAMA,
+    /** Document scanner: finds the page, flattens it and gives it a scanned look. */
+    SCAN,
     /** Aligned multi-frame average that blurs moving subjects (waterfalls, traffic). */
     LONG_EXPOSURE,
     /** Camera2 MediaRecorder recording at a low capture rate, played back at 30 fps. */
@@ -18,7 +20,7 @@ enum class CameraMode {
 
 /** Mode rows shown under the shutter. Single source of truth for the UI. */
 object CameraModes {
-    val photo = listOf(CameraMode.LONG_EXPOSURE, CameraMode.PORTRAIT, CameraMode.PHOTO, CameraMode.NIGHT_SIGHT, CameraMode.ASTRO, CameraMode.PANORAMA)
+    val photo = listOf(CameraMode.LONG_EXPOSURE, CameraMode.PORTRAIT, CameraMode.PHOTO, CameraMode.NIGHT_SIGHT, CameraMode.ASTRO, CameraMode.PANORAMA, CameraMode.SCAN)
     val video = listOf(CameraMode.SLOW_MO, CameraMode.VIDEO, CameraMode.TIME_LAPSE)
 
     fun label(mode: CameraMode): String = when (mode) {
@@ -28,6 +30,7 @@ object CameraModes {
         CameraMode.SLOW_MO -> "Slow motion"
         CameraMode.PORTRAIT -> "Portrait"
         CameraMode.PANORAMA -> "Panorama"
+        CameraMode.SCAN -> "Scan"
         CameraMode.LONG_EXPOSURE -> "Long exposure"
         CameraMode.TIME_LAPSE -> "Time lapse"
         CameraMode.ASTRO -> "Astro"

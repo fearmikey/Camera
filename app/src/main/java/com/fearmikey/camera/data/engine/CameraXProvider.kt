@@ -25,11 +25,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.fearmikey.camera.data.engine.analysis.CodeScanAnalyzer
 import com.fearmikey.camera.data.engine.analysis.CodeScanFrame
+import com.fearmikey.camera.data.engine.analysis.DocumentAnalyzer
+import com.fearmikey.camera.data.engine.analysis.DocumentFrame
 import com.fearmikey.camera.data.engine.analysis.FrameAnalysisRouter
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceAnalyzer
 import com.fearmikey.camera.data.engine.analysis.PortraitFaceFrame
 import com.fearmikey.camera.data.engine.gesture.GestureAnalyzer
 import com.fearmikey.camera.data.engine.gesture.GestureResult
+import com.fearmikey.camera.data.engine.processing.DocumentScanner
 import com.fearmikey.camera.data.engine.processing.ImageProcessor
 import com.fearmikey.camera.data.engine.processing.PanoramaFrameAnalyzer
 import com.fearmikey.camera.data.engine.processing.PanoramaSession
@@ -86,6 +89,7 @@ class CameraXProvider(
     private var lowLightListener: ((Boolean) -> Unit)? = null
     private var codeScanListener: ((CodeScanFrame) -> Unit)? = null
     private var portraitFacesListener: ((PortraitFaceFrame) -> Unit)? = null
+    private var documentListener: ((DocumentFrame) -> Unit)? = null
     private var captureHandedOffListener: (() -> Unit)? = null
     private var focusReleasedListener: (() -> Unit)? = null
 
@@ -248,6 +252,8 @@ class CameraXProvider(
         val codes: Boolean,
         val portraitFaces: Boolean,
         val panorama: Boolean,
+        /** Scan mode's live document outline. */
+        val documents: Boolean = false,
         /**
          * MAX on the back camera in Photo: ImageCapture may pick the sensor's high-resolution
          * sizes (PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE), which the standard stream
@@ -284,6 +290,7 @@ class CameraXProvider(
             codes = currentPrefs.scanQrCodes && currentMode == CameraMode.PHOTO,
             portraitFaces = currentMode == CameraMode.PORTRAIT,
             panorama = currentMode == CameraMode.PANORAMA,
+            documents = currentMode == CameraMode.SCAN,
             fullResolution = currentMode == CameraMode.PHOTO &&
                 currentPrefs.resolution == ResolutionMode.MP_50 &&
                 selector != CameraSelector.DEFAULT_FRONT_CAMERA,
@@ -357,6 +364,8 @@ class CameraXProvider(
         val wantGesture = spec.gesture
         val wantCodes = spec.codes
         val wantPortraitFaces = spec.portraitFaces
+        val wantDocuments = spec.documents
+        documentListener?.let { l -> mainExecutor.execute { l(DocumentFrame.EMPTY) } }
         // A new analyzer starts with an empty "recent codes" set, so clear the UI too.
         codeScanListener?.let { l -> mainExecutor.execute { l(CodeScanFrame.EMPTY) } }
         // The old Portrait analyzer has its own threads: stop them before clearing the UI, so
@@ -364,7 +373,7 @@ class CameraXProvider(
         portraitAnalyzer?.close()
         portraitAnalyzer = null
         portraitFacesListener?.let { l -> mainExecutor.execute { l(PortraitFaceFrame.EMPTY) } }
-        if (wantGesture || wantCodes || wantPortraitFaces) {
+        if (wantGesture || wantCodes || wantPortraitFaces || wantDocuments) {
             gestureAnalyzer?.close()
             val gesture = if (wantGesture) {
                 GestureAnalyzer(deviceRotation = ::analysisDeviceRotation) { result -> gestureListener?.invoke(result) }
@@ -387,11 +396,15 @@ class CameraXProvider(
                 mainExecutor.execute { portraitFacesListener?.invoke(frame) }
             } else null
             portraitAnalyzer = portraitFaces
-            val analyzer = FrameAnalysisRouter(gesture, codes, portraitFaces)
+            val documents = if (wantDocuments) DocumentAnalyzer { frame ->
+                mainExecutor.execute { documentListener?.invoke(frame) }
+            } else null
+            val analyzer = FrameAnalysisRouter(gesture, codes, portraitFaces, documents)
             // QR codes and barcodes need the pixels; so does the palm timer for people a few
             // meters away (it only processes crops around the face, so the cost stays low).
             val analysisSize = when {
                 wantCodes -> android.util.Size(1280, 720)
+                wantDocuments -> android.util.Size(1280, 960)
                 wantGesture -> android.util.Size(1280, 960)
                 else -> android.util.Size(640, 480)
             }
@@ -755,6 +768,7 @@ class CameraXProvider(
                 if (!isPanoramaActive) startPanorama({}, onError) else stopPanorama(onSuccess, onError)
             }
             currentMode == CameraMode.PORTRAIT -> withSetShutter { capturePortrait(onSuccess, onError) }
+            currentMode == CameraMode.SCAN -> onError(Exception("Scan mode captures with captureDocument"))
             currentMode == CameraMode.SLOW_MO -> onError(Exception("Capture photo not supported in Slow Mo mode."))
             currentPrefs.resolution == ResolutionMode.MP_12 && !isFrontCamera ->
                 withSetShutter { captureBinnedPhoto(onSuccess, onError) }
@@ -1121,6 +1135,38 @@ class CameraXProvider(
 
     override fun setOnPortraitFacesListener(listener: (PortraitFaceFrame) -> Unit) {
         portraitFacesListener = listener
+    }
+
+    override fun setOnDocumentListener(listener: (DocumentFrame) -> Unit) {
+        documentListener = listener
+    }
+
+    override fun captureDocument(onCaptured: (Bitmap, FloatArray?) -> Unit, onError: (Exception) -> Unit) {
+        if (currentMode != CameraMode.SCAN) {
+            onError(IllegalStateException("Not in Scan mode"))
+            return
+        }
+        captureUprightBitmap(onBitmap = { bitmap ->
+            // The still is sharper and larger than the live frames: find the outline again on it.
+            val corners = DocumentScanner.detect(bitmap)
+            Log.i(TAG, "Scan: ${bitmap.width}x${bitmap.height}, document ${if (corners != null) "found" else "not found"}")
+            withContext(Dispatchers.Main) { onCaptured(bitmap, corners) }
+        }, onError = onError, maxPixels = SCAN_MAX_PIXELS)
+    }
+
+    override fun saveDocument(page: Bitmap, onSuccess: (String) -> Unit, onError: (Exception) -> Unit) {
+        val location = locationProvider()
+        scope.launch(Dispatchers.IO) {
+            val uri = try {
+                mediaSaver.saveJpeg(page, "SCAN", location)
+            } catch (e: Exception) {
+                Log.e(TAG, "Saving the scan failed", e)
+                null
+            }
+            withContext(Dispatchers.Main) {
+                if (uri != null) onSuccess(uri.toString()) else onError(Exception("Failed to save the scan"))
+            }
+        }
     }
 
     override fun setOnCaptureHandedOffListener(listener: () -> Unit) {
@@ -1739,6 +1785,8 @@ class CameraXProvider(
         // Portrait works on <= ~12.6MP: full-sensor (e.g. 50MP) bitmaps would cost ~200MB each
         // and the segmentation/blur run at fixed working sizes anyway.
         const val PORTRAIT_MAX_PIXELS = 12_600_000L
+        /** Scan stills: plenty for text at A4 (about 300 dpi), light enough to flatten quickly. */
+        const val SCAN_MAX_PIXELS = 12_600_000L
         // Portraits that may be waiting or in work behind the shutter (see capturePortrait).
         const val PORTRAIT_MAX_PENDING = 2
         // Zoom Enhance copies that may be waiting or in work behind the shutter (see enhanceAndSave).

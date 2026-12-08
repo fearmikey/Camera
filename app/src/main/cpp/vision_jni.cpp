@@ -19,6 +19,7 @@
 #include "PortraitDepthNet.hpp"
 #include "PortraitEngine.hpp"
 #include "PortraitSegNet.hpp"
+#include "ScanEngine.hpp"
 #include "ZoomEnhanceNet.hpp"
 
 #include <algorithm>
@@ -1593,6 +1594,62 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeDecode
     }
     env->SetFloatArrayRegion(cornersOut, 0, static_cast<jsize>(corners.size()), corners.data());
     return result;
+}
+
+// ===========================================================================
+// Document scanning (Scan mode, ScanEngine.cpp)
+// ===========================================================================
+
+/** Document outline in [bitmap]: 8 floats (TL TR BR BL, x/y normalized 0..1), or null if none. */
+JNIEXPORT jfloatArray JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeDetectDocument(
+        JNIEnv* env, jobject, jobject bitmap) {
+    LockedBitmap bmp(env, bitmap);
+    if (!bmp.ok()) return nullptr;
+    try {
+        std::array<cv::Point2f, 4> q{};
+        if (!scan::detectDocument(bmp.mat(), q)) return nullptr;
+        jfloat v[8];
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = q[i].x;
+            v[2 * i + 1] = q[i].y;
+        }
+        jfloatArray out = env->NewFloatArray(8);
+        if (out) env->SetFloatArrayRegion(out, 0, 8, v);
+        return out;
+    } catch (const std::exception& e) {
+        LOGE("Document detection failed: %s", e.what());
+        return nullptr;
+    }
+}
+
+/**
+ * Flattens the quad [cornersPx] (TL TR BR BL, pixels of [src]) into [out], whose size is the
+ * page size, then applies the scan look [mode] (scan::Mode) in place.
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeWarpDocument(
+        JNIEnv* env, jobject, jobject src, jfloatArray cornersPx, jobject outBitmap, jint mode) {
+    if (env->GetArrayLength(cornersPx) < 8) return JNI_FALSE;
+    jfloat c[8];
+    env->GetFloatArrayRegion(cornersPx, 0, 8, c);
+    LockedBitmap in(env, src);
+    LockedBitmap out(env, outBitmap);
+    if (!in.ok() || !out.ok()) {
+        LOGE("Document warp: bitmap couldn't be locked (%d, %d)", in.error(), out.error());
+        return JNI_FALSE;
+    }
+    try {
+        const std::array<cv::Point2f, 4> px = {
+            cv::Point2f(c[0], c[1]), cv::Point2f(c[2], c[3]), cv::Point2f(c[4], c[5]), cv::Point2f(c[6], c[7])};
+        cv::Mat& dst = out.mat();
+        scan::warpDocument(in.mat(), px, dst);
+        scan::applyLook(dst, mode);
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        LOGE("Document warp failed: %s", e.what());
+        return JNI_FALSE;
+    }
 }
 
 }  // extern "C"

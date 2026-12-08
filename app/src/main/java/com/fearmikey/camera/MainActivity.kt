@@ -549,6 +549,13 @@ fun CameraScreen(
                     ) {
                         com.fearmikey.camera.ui.camera.NightCaptureReticle(viewModel.captureMotion)
                     }
+                    if (uiState.currentMode == CameraMode.SCAN && !uiState.isProcessing && uiState.scanReview == null) {
+                        com.fearmikey.camera.ui.camera.DocumentOverlay(
+                            frameFlow = viewModel.documentFrame,
+                            previewView = previewView,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                     if (uiState.currentMode == CameraMode.PHOTO && uiState.userPreferences.scanQrCodes) {
                         com.fearmikey.camera.ui.camera.CodeOutlineOverlay(
                             frameFlow = viewModel.codeScanFrame,
@@ -993,6 +1000,20 @@ fun CameraScreen(
                         }
                     }
                 }
+            }
+
+            // Scan mode's review of the shot just taken (flattened page, looks, corners, Save).
+            uiState.scanReview?.let { review ->
+                com.fearmikey.camera.ui.camera.ScanReviewScreen(
+                    review = review,
+                    onCorners = { viewModel.setScanCorners(it) },
+                    onResetCorners = { viewModel.resetScanCorners() },
+                    onFilter = { viewModel.setScanFilter(it) },
+                    onAdjust = { viewModel.adjustScan() },
+                    onDoneAdjusting = { viewModel.finishScanAdjust() },
+                    onRetake = { viewModel.closeScan() },
+                    onSave = { viewModel.saveScan() },
+                )
             }
 
             // Background Task Indicator (Top Center)

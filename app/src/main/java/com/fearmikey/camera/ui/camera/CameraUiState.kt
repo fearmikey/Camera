@@ -120,6 +120,8 @@ data class CameraUiState(
     val astroCapabilities: com.fearmikey.camera.domain.model.AstroCapabilities? = null,
     /** The running Astro session; null when none. The camera (and mode changes) are locked while set. */
     val astroSession: com.fearmikey.camera.domain.model.AstroSessionState? = null,
+    /** Scan mode's review of the photo just taken (corners, look, preview); null otherwise. */
+    val scanReview: ScanReview? = null,
 ) {
     /**
      * What the current mode, camera and settings support, and which pipeline the next shot
@@ -158,3 +160,28 @@ data class CameraUiState(
     val isSlowCapture: Boolean
         get() = showsProcessingOverlay || isHoldStillCapture
 }
+
+/** Which page of the scan review is showing. */
+enum class ScanStep {
+    /** The photo with the document outline, whose corners can be dragged. */
+    ADJUST,
+    /** The flattened page with its look, ready to save. */
+    RESULT,
+}
+
+/**
+ * Scan mode review. [source] is the photo (kept in memory, not saved), [corners] the outline
+ * (DocumentQuad layout) and [detectedCorners] what detection found (null if nothing), for
+ * Reset. [preview] is the flattened page at screen size for [corners] and [filter], null while
+ * it renders.
+ */
+@androidx.compose.runtime.Immutable
+data class ScanReview(
+    val source: android.graphics.Bitmap,
+    val corners: FloatArray,
+    val detectedCorners: FloatArray?,
+    val filter: com.fearmikey.camera.domain.model.ScanFilter,
+    val step: ScanStep,
+    val preview: android.graphics.Bitmap? = null,
+    val saving: Boolean = false,
+)
