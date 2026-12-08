@@ -58,6 +58,9 @@ target_link_libraries(portrait_synthetic PRIVATE portrait_engine)
 add_executable(portrait_motion motion.cpp)
 target_link_libraries(portrait_motion PRIVATE portrait_engine)
 
+add_executable(portrait_drift drift.cpp)
+target_link_libraries(portrait_drift PRIVATE portrait_engine)
+
 add_executable(portrait_photo photo.cpp)
 target_link_libraries(portrait_photo PRIVATE portrait_engine)
 target_compile_definitions(portrait_photo PRIVATE
