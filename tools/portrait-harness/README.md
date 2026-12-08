@@ -52,6 +52,12 @@ It prints the speed per frame (frame long sides per second), where the app would
 picture moving, and a summary; `--start` and `--stop` try other thresholds. A screen recording
 overstates the movement a little, because the app's own overlay and face brackets move in it.
 
+Without a face, what the overlay keeps sharp is the subject from the depth network, which runs
+only every second or so; slow movement under the thresholds adds up meanwhile (`PictureDrift.kt`).
+`build/portrait_drift [noise sigma] [floor] [limit]` pans a synthetic scene at several speeds
+and prints how long a subject stays trusted and how far the picture has moved by then, with and
+without the drift limit (no photos or models needed).
+
 ## Test photos
 
 Leave **Settings > Keep original portraits** on (the default), take Portrait photos, and copy the
