@@ -43,8 +43,12 @@ object ZoomBurst {
      */
     const val MAX_GRID_PIXELS = 2_000_000L
     private const val MIN_GRID_SIDE = 64
-    /** Zoom Enhance's input for a merge, relative to a single photo's ([enhancePlan]; harness-tuned). */
-    const val DETAIL_GAIN = 1.5f
+    /**
+     * Zoom Enhance's input for a merge, relative to a single photo's ([enhancePlan]). 1 keeps Zoom
+     * Enhance as fast as for a single photo (owner's choice, 2026-12-08); 1.5 gave the harness's
+     * extra AI detail (+0.24 dB) at about twice the time.
+     */
+    const val DETAIL_GAIN = 1f
 
     /** Longest frame time at 1x with OIS (shorter frames when zoomed, see [maxExposureNs]). */
     const val MAX_EXPOSURE_1X_OIS_NS = 66_000_000L
