@@ -20,6 +20,7 @@
 #include "PortraitEngine.hpp"
 #include "PortraitSegNet.hpp"
 #include "ScanEngine.hpp"
+#include "ZoomBurst.hpp"
 #include "ZoomEnhanceNet.hpp"
 
 #include <algorithm>
@@ -1694,6 +1695,91 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeWarpDo
         LOGE("Document warp failed: %s", e.what());
         return JNI_FALSE;
     }
+}
+
+// ===========================================================================
+// Zoom Enhance burst: multi-frame super-resolution merge (ZoomBurst.cpp)
+// ===========================================================================
+
+JNIEXPORT jlong JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomBurstCreate(
+        JNIEnv*, jobject, jint gridWidth, jint gridHeight, jfloat crop) {
+    if (gridWidth < 16 || gridHeight < 16) return 0;
+    try {
+        return reinterpret_cast<jlong>(new zoomsr::BurstMerger(cv::Size(gridWidth, gridHeight), crop));
+    } catch (const std::exception& e) {
+        LOGE("Zoom burst: create failed: %s", e.what());
+        return 0;
+    }
+}
+
+/** Adds one YUV_420_888 frame (converted to RGB here; the merger keeps only its grid-sized copy). */
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomBurstAddFrame(
+        JNIEnv* env, jobject, jlong ptr, jobject yBuf, jobject uBuf, jobject vBuf, jint width, jint height,
+        jint yRowStride, jint uvRowStride, jint uvPixelStride) {
+    auto* merger = reinterpret_cast<zoomsr::BurstMerger*>(ptr);
+    if (!merger) return JNI_FALSE;
+    auto* y = static_cast<uint8_t*>(env->GetDirectBufferAddress(yBuf));
+    auto* u = static_cast<uint8_t*>(env->GetDirectBufferAddress(uBuf));
+    auto* v = static_cast<uint8_t*>(env->GetDirectBufferAddress(vBuf));
+    if (!y || !u || !v) return JNI_FALSE;
+    try {
+        cv::Mat rgb;
+        if (!yuv420ToRgb(y, u, v, width, height, yRowStride, uvRowStride, uvPixelStride, rgb)) return JNI_FALSE;
+        return merger->addFrame(rgb) ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        LOGE("Zoom burst: add frame failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+/**
+ * Finishes the merge: [gridOut] gets the merged image at the grid size and [photoOut] the same
+ * resized to the photo's size (cubic), both turned upright by [rotationDegrees] (their sizes
+ * are the rotated ones). Writes the frame counts to [counts] (received, merged, left out).
+ */
+JNIEXPORT jboolean JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomBurstFinish(
+        JNIEnv* env, jobject, jlong ptr, jint rotationDegrees, jobject gridOut, jobject photoOut, jintArray counts) {
+    auto* merger = reinterpret_cast<zoomsr::BurstMerger*>(ptr);
+    if (!merger) return JNI_FALSE;
+    LockedBitmap grid(env, gridOut);
+    LockedBitmap photo(env, photoOut);
+    if (!grid.ok() || !photo.ok()) return JNI_FALSE;
+    try {
+        cv::Mat rgb;
+        if (!merger->finish(rgb)) return JNI_FALSE;
+        const zoomsr::Stats& s = merger->stats();
+        LOGI("Zoom burst: %d of %d frames merged (%d left out) at %dx%d; prepare %.0f ms, align %.0f ms, "
+             "merge %.0f ms, finish %.0f ms",
+             s.merged, s.received, s.leftOut, rgb.cols, rgb.rows, s.prepareMs, s.alignMs, s.mergeMs, s.finishMs);
+        if (counts && env->GetArrayLength(counts) >= 3) {
+            const jint c[3] = {s.received, s.merged, s.leftOut};
+            env->SetIntArrayRegion(counts, 0, 3, c);
+        }
+        rotateInPlace(rgb, rotationDegrees);
+        if (rgb.cols != grid.mat().cols || rgb.rows != grid.mat().rows) {
+            LOGE("Zoom burst: grid bitmap size mismatch");
+            return JNI_FALSE;
+        }
+        writeRgbToRgba(rgb, grid.mat());
+        cv::Mat big;
+        const cv::Size photoSize(photo.mat().cols, photo.mat().rows);
+        const bool shrink = photoSize.width <= rgb.cols && photoSize.height <= rgb.rows;
+        cv::resize(rgb, big, photoSize, 0, 0, shrink ? cv::INTER_AREA : cv::INTER_CUBIC);
+        writeRgbToRgba(big, photo.mat());
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        LOGE("Zoom burst: finish failed: %s", e.what());
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeZoomBurstRelease(
+        JNIEnv*, jobject, jlong ptr) {
+    delete reinterpret_cast<zoomsr::BurstMerger*>(ptr);
 }
 
 }  // extern "C"

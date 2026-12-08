@@ -13,6 +13,7 @@ import com.fearmikey.camera.domain.model.AstroConfig
 import com.fearmikey.camera.domain.model.AstroEvent
 import com.fearmikey.camera.domain.model.CameraHardwareCapabilities
 import com.fearmikey.camera.domain.model.CameraMode
+import com.fearmikey.camera.domain.model.CapturePipeline
 import com.fearmikey.camera.domain.model.FlashMode
 import com.fearmikey.camera.domain.model.ModeCapabilities
 import com.fearmikey.camera.domain.model.ProConfig
@@ -86,7 +87,12 @@ class HybridCaptureEngine(
             manualExposure = isProMode && proConfig.hasManualExposure,
         )
         if (!pipeline.usesCamera2) {
-            cameraXProvider.capturePhoto(onSuccess, onError)
+            val shot = if (pipeline == CapturePipeline.PHOTO && zoomBurstFailures < zoomBurstMaxFailures) {
+                cameraXProvider.zoomBurstShot(manualControls = isProMode)
+            } else {
+                null
+            }
+            if (shot != null) captureZoomBurst(shot, onSuccess, onError) else cameraXProvider.capturePhoto(onSuccess, onError)
             return
         }
         // A long-press lock shoots with the lens where CameraX locked it (null without a lock).
@@ -107,6 +113,51 @@ class HybridCaptureEngine(
             }
         }
         camera2Provider.capture(pipeline, done, failed)
+    }
+
+    /** Zoom Enhance bursts that failed in a row; from [zoomBurstMaxFailures] on, single shots. */
+    private var zoomBurstFailures = 0
+    private val zoomBurstMaxFailures = 2
+
+    override fun plansZoomBurst(): Boolean {
+        if (zoomBurstFailures >= zoomBurstMaxFailures) return false
+        val pipeline = ModeCapabilities.pipelineFor(
+            currentMode, isFrontCamera, currentPrefs, sceneIsDark,
+            manualExposure = isProMode && proConfig.hasManualExposure,
+        )
+        return pipeline == CapturePipeline.PHOTO && cameraXProvider.zoomBurstShot(manualControls = isProMode) != null
+    }
+
+    /**
+     * Zoom Enhance burst: Camera2 shoots the frames, CameraX comes back as soon as they are in,
+     * and CameraXProvider merges, upscales and saves in the background (handing the shutter back).
+     * If the burst fails, the shot is retaken the usual way (one CameraX photo).
+     */
+    private fun captureZoomBurst(
+        shot: CameraXProvider.ZoomShot,
+        onSuccess: (String) -> Unit,
+        onError: (Exception) -> Unit,
+    ) {
+        camera2Provider.setLockedFocusDistance(cameraXProvider.lockedFocusDistance())
+        cameraXProvider.unbind()
+        camera2Provider.captureZoomBurst(
+            shot.digitalZoom,
+            onCaptured = { merger ->
+                onMain {
+                    zoomBurstFailures = 0
+                    cameraXProvider.restore()
+                    cameraXProvider.finishZoomBurst(merger, shot, onSuccess, onError)
+                }
+            },
+            onError = { error ->
+                onMain {
+                    zoomBurstFailures++
+                    android.util.Log.w("HybridCaptureEngine", "Zoom burst failed ($zoomBurstFailures); taking one photo", error)
+                    cameraXProvider.restore()
+                    cameraXProvider.capturePhoto(onSuccess, onError)
+                }
+            },
+        )
     }
 
     override fun startPanorama(onSuccess: () -> Unit, onError: (Exception) -> Unit) {

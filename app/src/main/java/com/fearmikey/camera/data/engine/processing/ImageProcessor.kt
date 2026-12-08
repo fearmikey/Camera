@@ -122,10 +122,15 @@ class ImageProcessor(
     ): PortraitSegmenter.Result = portraitSegmenter.applyBokeh(baseBitmap, faces, strength, focus)
 
     /**
-     * Zoom Enhance: an upscaled copy of [photo] (same size) following [plan], or null when it
-     * fails. Slow (seconds): call it off the main thread, one photo at a time.
+     * Zoom Enhance: an upscaled copy of [photo] ([outWidth] x [outHeight], by default the same
+     * size) following [plan], or null when it fails. Slow (seconds): call it off the main thread, one photo at a time.
      */
-    fun enhanceZoom(photo: Bitmap, plan: ZoomEnhancePlan): ZoomEnhancer.Result? = zoomEnhancer.enhance(photo, plan)
+    fun enhanceZoom(
+        photo: Bitmap,
+        plan: ZoomEnhancePlan,
+        outWidth: Int = photo.width,
+        outHeight: Int = photo.height,
+    ): ZoomEnhancer.Result? = zoomEnhancer.enhance(photo, plan, outWidth, outHeight)
 
     private companion object {
         const val TAG = "ImageProcessor"

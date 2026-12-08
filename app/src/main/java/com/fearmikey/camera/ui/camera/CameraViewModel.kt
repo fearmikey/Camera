@@ -876,8 +876,13 @@ class CameraViewModel(
             captureScan()
             return
         }
-        // Snapshot the pipeline now: the scene state may change while the burst runs.
-        _uiState.update { it.copy(isProcessing = true, capturePipeline = it.modeCaps.pipeline, captureProgress = 0f, captureStage = null) }
+        // Snapshot the pipeline now: the scene state may change while the burst runs. A Zoom
+        // Enhance burst is a Camera2 capture while its frames are shot.
+        val zoomBurst = _uiState.value.modeCaps.pipeline == CapturePipeline.PHOTO && captureEngine.plansZoomBurst()
+        _uiState.update {
+            val pipeline = if (zoomBurst) CapturePipeline.ZOOM_BURST else it.modeCaps.pipeline
+            it.copy(isProcessing = true, capturePipeline = pipeline, captureProgress = 0f, captureStage = null)
+        }
         val capture = Any()
         activeCapture = capture
         // True when this capture still holds the shutter; false when it was handed off (the
