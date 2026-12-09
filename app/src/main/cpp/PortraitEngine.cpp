@@ -81,6 +81,13 @@ constexpr double kFocusKeepArea = 0.02;   // in-focus islands under this share o
 constexpr double kFocusBandFrac = 0.02;   // the fade starts this far (of the long side) outside the core
 constexpr double kFocusMinBlur = 0.15;    // share of the radius right outside the depth of field
 constexpr double kNetDepthAgreement = 0.5;
+// The viewfinder's subject from one depth run to the next (previewSubject's focus). A focus
+// within kFocusStayTol of the previous one, in levels (shares of the frame's depth range), is
+// the same thing as before, and the bins of the vote that near it count kFocusStayGain times:
+// enough to hold a choice between two things about as good against the noise of a frame, not
+// enough to hold it once the other is clearly the better subject.
+constexpr double kFocusStayTol = 0.08;
+constexpr double kFocusStayGain = 1.5;
 // The depth of field is a slab of distance, but a subject has depth of its own: a rooster's tail
 // fans out behind its body and falls outside the slab (completeByDepth). What stands out from
 // what is behind it on both sides of its row by kStandOut of the range (a head or a tail with
@@ -92,6 +99,14 @@ constexpr double kNetDepthAgreement = 0.5;
 // and that blurred white-on-white tails and thin legs once the depth was better than color).
 constexpr double kStandOut = 0.25;
 constexpr double kStandNear = 1.0;
+// Less than kStandOut is enough for a part that continues the subject inside its outline (a
+// cup seen from above: its lower third stood out by 0.21 to 0.05 of the range and was blurred).
+constexpr double kContinueStandOut = 0.06;
+constexpr double kContinueFull = 0.12;  // ...at full strength from this much on (see completeByDepth)
+// ...but only that far behind the focus (in ranges): the cup's base was 0.3 to 0.4 behind; a door
+// edge behind a dog's ear, which touches the ear without a jump and stands out a little from
+// the wall, 0.6 to 0.85 (three of the owner's dog photos kept it sharp up to the top edge).
+constexpr double kContinueFar = 0.5;
 // People with faces (trimPeopleByDepth): the person network takes thin things radiating from
 // behind a head for person (ceiling-fan blades). Its parts farther behind the farthest face
 // than kPeopleTrimFar of the face-to-background range are dropped, judged by the nearest
@@ -856,6 +871,11 @@ struct DepthSubject {
                       // neighborhood (so it is only large where everything around is far too)
     cv::Mat rel;      // CV_32F, same size: signed (disparity - focus) / range, negative = farther
     DepthScale scale;
+    float level = -1.f;  // the focus within the frame's depth range: 0 (far end) .. 1 (near end)
+    // After a vote: the best distance farther than kFocusStayTol from the winner (another
+    // thing), as a level, and its score as a share of the winner's. Under 0 = none.
+    float rival = -1.f;
+    float rivalScore = 0.f;
 };
 
 // The square of kFocusTapFrac of the long side around a normalized point, in a frame of `size`.
@@ -870,8 +890,10 @@ cv::Rect tapWindow(const cv::Point2f& p, cv::Size size) {
 // subject; the focus is then its median distance instead of the middle of the frame's.
 // point: optional held tap (normalized), used without a guess: the focus is the median
 // distance around it, and only what is joined to it stays sharp.
+// stay: optional level of an earlier focus in the same scene (the viewfinder's, see
+// kFocusStayTol), used without a guess or a point: the vote leans towards it.
 DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv::Mat* guess = nullptr,
-                            const cv::Point2f* point = nullptr) {
+                            const cv::Point2f* point = nullptr, float stay = -1.f) {
     DepthSubject out;
     const int w = disparity.cols, h = disparity.rows;
     if (w < 8 || h < 8) return out;
@@ -926,20 +948,33 @@ DepthSubject subjectByDepth(const cv::Mat& disparity, cv::Size segSize, const cv
         }
         int best = 0;
         double bestScore = -1;
+        double scores[kBins];
         for (int b = 0; b < kBins; ++b) {
             const double smooth = hist[std::max(b - 1, 0)] + 2 * hist[b] + hist[std::min(b + 1, kBins - 1)];
-            const double score = smooth * (kFocusNearBias + (1.0 - kFocusNearBias) * (b + 0.5) / kBins);
+            double score = smooth * (kFocusNearBias + (1.0 - kFocusNearBias) * (b + 0.5) / kBins);
+            if (stay >= 0 && std::fabs((b + 0.5) / kBins - stay) <= kFocusStayTol) score *= kFocusStayGain;
+            scores[b] = score;
             if (score > bestScore) {
                 bestScore = score;
                 best = b;
             }
         }
         focus = far + static_cast<float>((best + 0.5) / scale);
+        // The runner-up that would be another subject, for the log (PreviewChoice).
+        int rival = -1;
+        for (int b = 0; b < kBins; ++b) {
+            if (std::abs(b - best) > kFocusStayTol * kBins && (rival < 0 || scores[b] > scores[rival])) rival = b;
+        }
+        if (rival >= 0 && bestScore > 0) {
+            out.rival = static_cast<float>((rival + 0.5) / kBins);
+            out.rivalScore = static_cast<float>(scores[rival] / bestScore);
+        }
     }
     // Normally the range runs from the subject to the far end; when the thing in focus is
     // itself far (something nearer stands at the side), a share of the whole range.
     const float range = std::max(focus - far, 0.25f * (near - far));
     out.scale = {focus, range, static_cast<float>(kFocusEdge)};
+    out.level = std::clamp((focus - far) / (near - far), 0.f, 1.f);
 
     cv::Mat d;
     cv::resize(disparity, d, segSize, 0, 0, cv::INTER_CUBIC);
@@ -1143,21 +1178,55 @@ void completeByDepth(DepthSubject& focus) {
     const int side = std::max(rel.cols, rel.rows);
     cv::Mat smooth;
     cv::GaussianBlur(rel, smooth, cv::Size(0, 0), std::max(1.0, side * 0.005));
-    cv::Mat stands = (rowStandOut(smooth) > kStandOut) & (rel > -kFocusFarPiece) & (rel < kStandNear);
+    const cv::Mat standOut = rowStandOut(smooth);
+    const cv::Mat inReach = (rel > -kFocusFarPiece) & (rel < kStandNear);
+    cv::Mat stands = (standOut > kStandOut) & inReach;
     // Only the standing-out parts joined to what is in focus.
     keepTouching(stands, focus.mask);
-    if (cv::countNonZero(stands) < kGrowMinArea * stands.total()) return;
-    cleanMask(stands, {}, kNetHoleFrac, false, 0.0);
-    focus.mask |= stands;
-
+    // A thing seen at an angle (a cup from above) runs away from the camera, and its far end
+    // stands out from what is beside it less and less, down to where it stands on the table
+    // at the table's distance. That end continues the subject: it stands out a little
+    // (kContinueStandOut), and it is reached from the subject without crossing a jump in
+    // distance, so it lies inside the subject's own outline. Where it is already in the depth of
+    // field but fading out (its middle), it is raised too.
+    const cv::Mat reached = focus.mask | stands;
+    // Only behind the focus: the far end. (Nearer parts that stand out are kStandOut's; letting
+    // this reach them too took in a crate's front through a patch of table in some viewfinder
+    // frames and not in others.)
+    const cv::Mat continues =
+        (standOut > kContinueStandOut) & (rel > -kContinueFar) & (rel < 0) & ~focus.jump & ~stands;
+    // The continuing pieces next to the subject: the parts of both together that hold some of it.
+    cv::Mat grown = continues | reached;
+    keepTouching(grown, reached);
+    grown &= continues;
+    const bool continued = cv::countNonZero(grown) >= kGrowMinArea * grown.total();
+    const bool standing = cv::countNonZero(stands) >= kGrowMinArea * stands.total();
+    if (!standing && !continued) return;
     const double ease = std::max(2.0, side * kFocusEaseFrac * 0.5);
-    cv::Mat soft;
-    stands.convertTo(soft, CV_32F, 1.0 / 255.0);
-    cv::GaussianBlur(soft, soft, cv::Size(0, 0), ease);
-    // Full strength over the whole part (the blur only softens its outline, which the matte
-    // refines anyway).
-    soft = cv::min(soft * 2.0, 1.0);
-    focus.falloff = cv::max(focus.falloff, soft);
+
+    if (standing) {
+        cleanMask(stands, {}, kNetHoleFrac, false, 0.0);
+        focus.mask |= stands;
+        cv::Mat soft;
+        stands.convertTo(soft, CV_32F, 1.0 / 255.0);
+        cv::GaussianBlur(soft, soft, cv::Size(0, 0), ease);
+        // Full strength over the whole part (the blur only softens its outline, which the matte
+        // refines anyway).
+        soft = cv::min(soft * 2.0, 1.0);
+        focus.falloff = cv::max(focus.falloff, soft);
+    }
+    if (continued) {
+        // Its strength grows with how much it stands out, up to full at kContinueFull: a part
+        // near kContinueStandOut (a crate's front behind the bottles in it) then changes a
+        // little between viewfinder frames instead of being sharp in one and blurred in the
+        // next.
+        focus.mask |= grown;
+        cv::Mat weight = (standOut - kContinueStandOut) * (1.0 / (kContinueFull - kContinueStandOut));
+        weight = cv::min(cv::max(weight, 0.0), 1.0);
+        weight.setTo(0, ~grown);
+        cv::GaussianBlur(weight, weight, cv::Size(0, 0), ease * 0.5);
+        focus.falloff = cv::max(focus.falloff, weight);
+    }
 }
 
 // The network's people mask without what lies far behind the faces (see kPeopleTrimFar).
@@ -1408,9 +1477,107 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
     if (alphaOut) alpha8.copyTo(*alphaOut);
 }
 
-float frameMotion(const cv::Mat& rgba, std::vector<float>& state) {
+// One cell of frameMotion's grid: its Lucas-Kanade motion estimate (thumbnail pixels, from
+// `prev` to `cur`) and its frame difference over its contrast (`jump`, roughly the pixels
+// moved when that is too far for the estimate).
+struct CellFlow {
+    double vx, vy, jump;
+};
+
+// The grid cells of two thumbnails (CV_32F, same size) with texture enough to tell motion.
+static std::vector<CellFlow> cellFlows(const cv::Mat& cur, const cv::Mat& prev, int grid) {
+    const int tw = cur.cols, th = cur.rows;
+    cv::Mat dt = cur - prev;
+    dt -= cv::mean(dt)[0];  // exposure changes are not motion
+    const cv::Mat mid = 0.5 * (cur + prev);
+    cv::Mat dx, dy;
+    cv::Sobel(mid, dx, CV_32F, 1, 0, 1, 0.5);
+    cv::Sobel(mid, dy, CV_32F, 0, 1, 1, 0.5);
+    std::vector<CellFlow> out;
+    for (int gy = 0; gy < grid; ++gy) {
+        for (int gx = 0; gx < grid; ++gx) {
+            const cv::Rect cell(1 + gx * (tw - 2) / grid, 1 + gy * (th - 2) / grid, (tw - 2) / grid, (th - 2) / grid);
+            double sxx = 0, sxy = 0, syy = 0, sxt = 0, syt = 0, absT = 0, absG = 0;
+            for (int y = cell.y; y < cell.y + cell.height; ++y) {
+                const float* px = dx.ptr<float>(y);
+                const float* py = dy.ptr<float>(y);
+                const float* pt = dt.ptr<float>(y);
+                for (int x = cell.x; x < cell.x + cell.width; ++x) {
+                    sxx += px[x] * px[x];
+                    sxy += px[x] * py[x];
+                    syy += py[x] * py[x];
+                    sxt += px[x] * pt[x];
+                    syt += py[x] * pt[x];
+                    absT += std::fabs(pt[x]);
+                    absG += std::sqrt(px[x] * px[x] + py[x] * py[x]);
+                }
+            }
+            const double n = cell.area();
+            if (absG / n < kMotionMinContrast) continue;  // a blank wall says nothing either way
+            // Lucas-Kanade, regularized so that a cell with contrast in one direction only
+            // reports the motion across it rather than noise along it.
+            const double reg = 0.5 * n;
+            const double a = sxx + reg, d = syy + reg, det = a * d - sxy * sxy;
+            out.push_back({(-sxt * d + syt * sxy) / det, (-syt * a + sxt * sxy) / det, absT / absG});
+        }
+    }
+    return out;
+}
+
+// The median of `v` (not empty; reordered).
+static double medianOf(std::vector<double>& v) {
+    const auto mid = v.begin() + static_cast<long>(v.size() / 2);
+    std::nth_element(v.begin(), mid, v.end());
+    double m = *mid;
+    if (v.size() % 2 == 0) m = 0.5 * (m + *std::max_element(v.begin(), mid));
+    return m;
+}
+
+// frameMotion's `shift`: how far the picture as a whole moved from `prev` to `cur`, in long
+// sides, NaN when unknown. The cells' estimates only reach about a pixel of the thumbnail (half
+// a long side per second at 30 fps, which a hand's shake at 2x zoom exceeds), so a phase
+// correlation of the whole thumbnails gives the coarse shift first; the previous thumbnail is
+// moved by it, and the median of the cells' estimates of what remains refines it (the phase
+// correlation alone is biased towards whole pixels, which loses a slow pan's tenths of a pixel).
+// The median, not the mean: a hand's shake moves every cell alike, a person walking through
+// a few.
+static cv::Point2f pictureShift(const cv::Mat& cur, const cv::Mat& prev, const std::vector<CellFlow>& unmoved,
+                                int grid) {
+    constexpr float kUnknown = std::numeric_limits<float>::quiet_NaN();
+    constexpr double kCoarseMinPx = 0.5, kCoarseMinResponse = 0.05;
+    cv::Mat window;
+    cv::createHanningWindow(window, cur.size(), CV_32F);
+    double response = 0;
+    // phaseCorrelate(a, b) is the shift that takes a to b. It is given copies: OpenCV's applies
+    // the window to its inputs in place, which spoiled the thumbnail kept for the next frame.
+    const cv::Point2d coarse = cv::phaseCorrelate(prev.clone(), cur.clone(), window, &response);
+    const bool useCoarse = response >= kCoarseMinResponse && std::hypot(coarse.x, coarse.y) >= kCoarseMinPx &&
+                           std::fabs(coarse.x) < cur.cols / 4.0 && std::fabs(coarse.y) < cur.rows / 4.0;
+    std::vector<CellFlow> moved;
+    if (useCoarse) {
+        cv::Mat shifted;
+        const cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, coarse.x, 0, 1, coarse.y);
+        cv::warpAffine(prev, shifted, m, prev.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        moved = cellFlows(cur, shifted, grid);
+    }
+    const std::vector<CellFlow>& cells = useCoarse ? moved : unmoved;
+    std::vector<double> xs, ys;
+    for (const CellFlow& c : cells) {
+        if (c.jump > kMotionJump) continue;  // still too far for the estimate
+        xs.push_back(c.vx);
+        ys.push_back(c.vy);
+    }
+    if (xs.size() < 3 || 2 * xs.size() < cells.size()) return {kUnknown, kUnknown};
+    const double side = std::max(cur.cols, cur.rows);
+    const cv::Point2d base = useCoarse ? coarse : cv::Point2d();
+    return {static_cast<float>((base.x + medianOf(xs)) / side), static_cast<float>((base.y + medianOf(ys)) / side)};
+}
+
+float frameMotion(const cv::Mat& rgba, std::vector<float>& state, cv::Point2f* shift) {
     CV_Assert(rgba.type() == CV_8UC4);
     constexpr int kSide = 64, kGrid = 4;
+    constexpr float kUnknown = std::numeric_limits<float>::quiet_NaN();
+    if (shift) *shift = {kUnknown, kUnknown};
     if (rgba.cols < kSide || rgba.rows < kSide) return -1.f;
     const int tw = rgba.cols >= rgba.rows ? kSide : std::max(8, kSide * rgba.cols / rgba.rows);
     const int th = rgba.cols >= rgba.rows ? std::max(8, kSide * rgba.rows / rgba.cols) : kSide;
@@ -1425,47 +1592,16 @@ float frameMotion(const cv::Mat& rgba, std::vector<float>& state) {
     float moved = -1.f;
     if (hasPrevious) {
         const cv::Mat prev(th, tw, CV_32F, state.data() + 2);
-        cv::Mat dt = cur - prev;
-        dt -= cv::mean(dt)[0];  // exposure changes are not motion
-        const cv::Mat mid = 0.5 * (cur + prev);
-        cv::Mat dx, dy;
-        cv::Sobel(mid, dx, CV_32F, 1, 0, 1, 0.5);
-        cv::Sobel(mid, dy, CV_32F, 0, 1, 1, 0.5);
+        const std::vector<CellFlow> cells = cellFlows(cur, prev, kGrid);
         moved = 0.f;
-        for (int gy = 0; gy < kGrid; ++gy) {
-            for (int gx = 0; gx < kGrid; ++gx) {
-                const cv::Rect cell(1 + gx * (tw - 2) / kGrid, 1 + gy * (th - 2) / kGrid, (tw - 2) / kGrid,
-                                    (th - 2) / kGrid);
-                double sxx = 0, sxy = 0, syy = 0, sxt = 0, syt = 0, absT = 0, absG = 0;
-                for (int y = cell.y; y < cell.y + cell.height; ++y) {
-                    const float* px = dx.ptr<float>(y);
-                    const float* py = dy.ptr<float>(y);
-                    const float* pt = dt.ptr<float>(y);
-                    for (int x = cell.x; x < cell.x + cell.width; ++x) {
-                        sxx += px[x] * px[x];
-                        sxy += px[x] * py[x];
-                        syy += py[x] * py[x];
-                        sxt += px[x] * pt[x];
-                        syt += py[x] * pt[x];
-                        absT += std::fabs(pt[x]);
-                        absG += std::sqrt(px[x] * px[x] + py[x] * py[x]);
-                    }
-                }
-                const double n = cell.area();
-                if (absG / n < kMotionMinContrast) continue;  // a blank wall says nothing either way
-                // Lucas-Kanade, regularized so that a cell with contrast in one direction
-                // only reports the motion across it rather than noise along it.
-                const double reg = 0.5 * n;
-                const double a = sxx + reg, d = syy + reg, det = a * d - sxy * sxy;
-                const double vx = (-sxt * d + syt * sxy) / det, vy = (-syt * a + sxt * sxy) / det;
-                double v = std::sqrt(vx * vx + vy * vy);
-                // Too far for that estimate (it assumes a pixel or less): the plain frame
-                // difference relative to the local contrast, roughly the pixels moved.
-                const double jump = absT / absG;
-                if (jump > kMotionJump) v = std::max(v, jump);
-                moved = std::max(moved, static_cast<float>(v / std::max(tw, th)));
-            }
+        for (const CellFlow& c : cells) {
+            double v = std::hypot(c.vx, c.vy);
+            // Too far for that estimate (it assumes a pixel or less): the plain frame
+            // difference relative to the local contrast, roughly the pixels moved.
+            if (c.jump > kMotionJump) v = std::max(v, c.jump);
+            moved = std::max(moved, static_cast<float>(v / std::max(tw, th)));
         }
+        if (shift) *shift = pictureShift(cur, prev, cells, kGrid);
     }
     state.resize(count + 2);
     state[0] = static_cast<float>(tw);
@@ -1476,7 +1612,8 @@ float frameMotion(const cv::Mat& rgba, std::vector<float>& state) {
     return moved;
 }
 
-cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize) {
+cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize,
+                       const PreviewFocus* focus) {
     CV_Assert(subjectProb.type() == CV_32F && !subjectProb.empty());
     if (disparity.empty()) return {};
     CV_Assert(disparity.type() == CV_32F);
@@ -1484,7 +1621,12 @@ cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv:
     cv::Mat prob, subject8;
     cv::resize(subjectProb, prob, size, 0, 0, cv::INTER_LINEAR);
     prob.convertTo(subject8, CV_8U, 255.0);
-    const cv::Mat farness = backgroundFarness(disparity, subject8, size, true);
+    // A subject found by distance brings its scale, as in renderBokeh: the farness starts at
+    // the edge of the depth of field.
+    const bool byDepth = focus && focus->range > 0;
+    const DepthScale scale{byDepth ? focus->disparity : 0.f, byDepth ? focus->range : 0.f,
+                           static_cast<float>(kFocusEdge)};
+    const cv::Mat farness = backgroundFarness(disparity, subject8, size, true, byDepth ? &scale : nullptr);
     if (farness.empty()) return {};
     cv::Mat small;
     cv::resize(farness, small, fitLongSide(size, kPreviewFarnessSide), 0, 0, cv::INTER_AREA);
@@ -1492,8 +1634,14 @@ cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv:
 }
 
 cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv::Mat& disparity,
-                       const std::vector<cv::Rect2f>& faces) {
+                       const std::vector<cv::Rect2f>& faces, PreviewFocus* memory, PreviewChoice* choice) {
     CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
+    const float previous = memory ? memory->level : -1.f;
+    if (memory) *memory = {};
+    PreviewChoice unused;
+    PreviewChoice& chosen = choice ? *choice : unused;
+    chosen = {};
+    chosen.previous = previous;
     if (disparity.empty()) return {};
     CV_Assert(disparity.type() == CV_32F);
     // As renderBokeh does without a face, at the overlay's mask size.
@@ -1511,29 +1659,65 @@ cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv
             const cv::Rect px = toPixels(f, segSize);
             if (px.width >= 2 && px.height >= 2) faceRects.push_back(px);
         }
-        if (faceRects.empty() || !networkMask(subjectProb, segSize, faceRects).empty()) return {};
+        if (faceRects.empty() || !networkMask(subjectProb, segSize, faceRects).empty()) {
+            chosen.person = true;
+            return {};
+        }
     }
     cv::Mat fg;
     if (!subjectProb.empty()) fg = networkMask(subjectProb, segSize, {});
-    DepthSubject focus;
+    // The network's guess, when the depth of field at its distance covers much the same area.
+    DepthSubject guessed;
     if (!fg.empty()) {
-        focus = subjectByDepth(disparity, segSize, &fg);
-        if (!focus.mask.empty() && maskAgreement(fg, focus.mask) >= kNetDepthAgreement) {
-            mergeGuess(focus, fg, resizedRgb(rgba, segSize));
-        } else {
-            focus = {};
+        guessed = subjectByDepth(disparity, segSize, &fg);
+        chosen.agreement = guessed.mask.empty() ? 0.f : static_cast<float>(maskAgreement(fg, guessed.mask));
+        if (chosen.agreement < kNetDepthAgreement) guessed = {};
+        chosen.guess = guessed.level;
+    }
+    // The vote, noted for the log.
+    const auto vote = [&](float stay) {
+        DepthSubject voted = subjectByDepth(disparity, segSize, nullptr, nullptr, stay);
+        chosen.vote = voted.level;
+        chosen.rival = voted.rival;
+        chosen.rivalScore = voted.rivalScore;
+        return voted;
+    };
+    const auto stays = [previous](const DepthSubject& s) {
+        return !s.mask.empty() && std::fabs(s.level - previous) <= kFocusStayTol;
+    };
+    DepthSubject focus;
+    bool network = false;
+    if (previous < 0) {
+        // Nothing to go by: as the photo decides.
+        network = !guessed.mask.empty();
+        focus = network ? guessed : vote(-1.f);
+    } else if (stays(guessed)) {
+        network = true;
+        focus = guessed;
+    } else {
+        // The guess is elsewhere (or gone): what the vote finds, leaning towards the previous
+        // focus. If that is elsewhere too, the scene has changed, and the guess counts again.
+        focus = vote(previous);
+        if (!stays(focus) && !guessed.mask.empty()) {
+            network = true;
+            focus = guessed;
         }
     }
-    if (focus.mask.empty()) focus = subjectByDepth(disparity, segSize);
     if (focus.mask.empty()) return {};
+    if (network) mergeGuess(focus, fg, resizedRgb(rgba, segSize));
     completeByDepth(focus);
+    if (memory) *memory = {focus.level, focus.scale.subject, focus.scale.range};
     cv::Mat subject;
     focus.mask.convertTo(subject, CV_32F, 1.0 / 255.0);
-    return subject.mul(focus.falloff);
+    subject = subject.mul(focus.falloff);
+    chosen.level = focus.level;
+    chosen.network = network;
+    chosen.kept = static_cast<float>(cv::countNonZero(subject > 0.5)) / static_cast<float>(subject.total());
+    return subject;
 }
 
 void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float strength, cv::Mat& overlay,
-                          const cv::Mat* farness) {
+                          const cv::Mat* farness, bool byDepth) {
     CV_Assert(rgba.type() == CV_8UC4 && !rgba.empty());
     CV_Assert(subjectProb.type() == CV_32F && !subjectProb.empty());
     CV_Assert(overlay.type() == CV_8UC4 && overlay.size() == rgba.size());
@@ -1544,12 +1728,19 @@ void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float
 
     // Opacity, worked out small (it is smooth, and the frame may be several times larger):
     // the background share per pixel, a soft decision around the network's 0.5, with a
-    // feathered edge (see kPreviewFeatherFrac).
+    // feathered edge (see kPreviewFeatherFrac). A subject found by distance is no probability:
+    // where it is between 0 and 1 the photo fades it out (the table running away from the
+    // thing on it), and a decision around 0.5 drew a line across the viewfinder there.
     const cv::Size maskSize = fitLongSide(size, kPreviewMaskSide);
     cv::Mat prob;
     cv::resize(subjectProb, prob, maskSize, 0, 0, cv::INTER_LINEAR);
-    cv::Mat t = cv::min(cv::max((prob - kPreviewLow) * (1.0 / (kPreviewHigh - kPreviewLow)), 0.0), 1.0);
-    const cv::Mat background = 1.0 - t.mul(t).mul(3.0 - 2.0 * t);
+    cv::Mat background;
+    if (byDepth) {
+        background = 1.0 - cv::min(cv::max(prob, 0.0), 1.0);
+    } else {
+        cv::Mat t = cv::min(cv::max((prob - kPreviewLow) * (1.0 / (kPreviewHigh - kPreviewLow)), 0.0), 1.0);
+        background = 1.0 - t.mul(t).mul(3.0 - 2.0 * t);
+    }
     const double feather = std::max(0.8, kPreviewFeatherFrac * std::max(maskSize.width, maskSize.height));
     cv::Mat soft;
     cv::GaussianBlur(background, soft, cv::Size(0, 0), feather, feather, cv::BORDER_REPLICATE);
@@ -1562,15 +1753,16 @@ void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float
     // -> standard deviation r / 2), on the 8-bit frame as it is. It is too faint for the
     // subject's colors to reach the opaque part of the feather, so they are not masked out of
     // it as they are for the photo. Graded by distance like the capture (gradedLensBlur): a
-    // copy at kDepthMinBlur of that spread and one at all of it, mixed per pixel by farness;
-    // without farness, the full spread everywhere.
+    // copy at kDepthMinBlur of that spread (kFocusMinBlur outside a depth of field, where the
+    // farness starts at 0) and one at all of it, mixed per pixel by farness; without farness,
+    // the full spread everywhere.
     const double sigma =
             std::max(0.6, 0.5 * kRadiusFrac * std::max(size.width, size.height) * strength * kPreviewStrength);
     cv::Mat rgb, farBlur, nearBlur, far;
     cv::cvtColor(rgba, rgb, cv::COLOR_RGBA2RGB);
     cv::GaussianBlur(rgb, farBlur, cv::Size(0, 0), sigma, sigma, cv::BORDER_REFLECT);
     if (graded) {
-        const double s = std::max(0.5, sigma * kDepthMinBlur);
+        const double s = std::max(0.5, sigma * (byDepth ? kFocusMinBlur : kDepthMinBlur));
         cv::GaussianBlur(rgb, nearBlur, cv::Size(0, 0), s, s, cv::BORDER_REFLECT);
         cv::Mat farSmall;
         farness->convertTo(farSmall, CV_8U, 255.0);

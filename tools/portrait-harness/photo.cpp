@@ -274,15 +274,17 @@ int main(int argc, char** argv) {
             const cv::Mat depthProb = portrait::personProbability(depthFrame);
             const cv::Mat disparity = portrait::previewDisparity(depthFrame);
             if (!depthProb.empty() && !disparity.empty()) {
-                depthSubject = portrait::previewSubject(depthFrame, depthProb, disparity, faces);
-                farness = portrait::previewFarness(depthSubject.empty() ? depthProb : depthSubject, disparity, depthFrame.size());
+                portrait::PreviewFocus focus;  // a first depth run: no earlier focus to keep
+                depthSubject = portrait::previewSubject(depthFrame, depthProb, disparity, faces, &focus);
+                farness = portrait::previewFarness(depthSubject.empty() ? depthProb : depthSubject, disparity,
+                                                   depthFrame.size(), depthSubject.empty() ? nullptr : &focus);
             }
         }
         const auto p0 = std::chrono::steady_clock::now();
         const cv::Mat prob = depthSubject.empty() ? portrait::personProbability(small) : depthSubject;
         cv::Mat overlay(small.size(), CV_8UC4);
         if (!prob.empty()) {
-            portrait::renderPreviewOverlay(small, prob, strength, overlay, &farness);
+            portrait::renderPreviewOverlay(small, prob, strength, overlay, &farness, !depthSubject.empty());
             const auto pms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - p0).count();
             cv::Mat shown(small.size(), CV_8UC3);
             for (int r = 0; r < small.rows; ++r) {

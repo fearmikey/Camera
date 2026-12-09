@@ -132,6 +132,9 @@ class ImageProcessor(
         outHeight: Int = photo.height,
     ): ZoomEnhancer.Result? = zoomEnhancer.enhance(photo, plan, outWidth, outHeight)
 
+    /** The first-launch setup's Zoom Enhance test ([ZoomEnhancer.check]); slow, off the main thread. */
+    fun checkZoomEnhance(): ZoomEnhancer.Check? = zoomEnhancer.check()
+
     private companion object {
         const val TAG = "ImageProcessor"
     }

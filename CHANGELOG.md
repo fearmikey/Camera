@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.10] - 2026-12-09
+
+### Added
+- Astro mode (between Night and Panorama): a tripod interval shooter for star trails. Manual exposures up to the sensor's longest shutter speed, focus locked at infinity, Kelvin white balance from the sensor's own calibration, 1 to 1000 frames (or until stopped) with an optional gap, optional RAW + JPEG, saved to DCIM/Astro. A running session shows a dim red screen with the frames saved, time left and free storage. Adapted from @theogatsios's fork, thanks @theogatsios.
+- Scan mode (after Panorama) for documents: a live outline of the page in the viewfinder, perspective correction with a corner editor and magnifier, and four looks (Auto removes shadows and tint, Grayscale, B&W, Original). Nothing is saved until you tap Save. Adapted from @theogatsios's fork, thanks @theogatsios.
+- Lens switching for phones that list an ultra wide or telephoto as a separate camera the default one can't reach (some Xiaomi, Poco, Motorola and older Samsung phones), including video on those lenses. Nothing changes on Pixels and current Samsungs. Adapted from @theogatsios's fork, thanks @theogatsios.
+- Photo zooms past the camera's own limit up to 100x (a 30x camera reaches 100x, a 10x camera 33x) with pinch or the volume keys, by cropping the viewfinder and the photo.
+- Zoom Enhance takes a short burst far past a lens and merges it before upscaling, like Pixel's Super Res Zoom: the saved photo has more real detail even without the AI copy.
+- First-launch setup: asks for the permissions (only the camera is required), shows which camera the power button's double press opens and helps make it this one, and tests the phone so Zoom Enhance is only offered where it runs fast enough. Existing installs see it once after updating; Settings > Advanced > Run setup again shows it again.
+
+### Improved
+- Zoom Enhance is faster and looks less painted: it uses the phone's GPU or NPU when one gives the same picture faster (it checks on the first enhanced photo and falls back to the CPU), uses lighter noise reduction by default, and no longer draws dark rims around edges.
+- The zoom row ends at twice the longest lens (for example .5 / 1x / 2x / 5x / 10x on a Pixel Pro) instead of at the top of the zoom range; pinch still goes all the way.
+- HDR merges faster (exposure fusion on a quarter-size base with full-size detail). Adapted from @theogatsios's fork, thanks @theogatsios.
+- Portrait's live blur without a face keeps the same subject from one depth estimate to the next instead of jumping between two similar candidates (a mug and a lamp behind it), a shaking hand no longer makes it drop the subject, and it comes back when you point at the subject again.
+- The zoom labels, the photo/video toggle and the manual-control icons turn in landscape, and icons take the short way round.
+
+### Fixed
+- HDR photos no longer hang on "merging" and fail on Qualcomm CamX phones (for example a Redmi Note 13 Pro 5G on LineageOS) (#1, thanks @theogatsios for the diagnosis and fixes).
+- Double-pressing the power button on a locked phone opens the camera again instead of only lighting up the screen.
+- The viewfinder no longer stays black after coming back from the gallery.
+- Portrait's live blur no longer trails behind and smears across the screen when the camera moves slowly with no face in view.
+- The zoom resets after leaving the app, so the zoom row no longer shows an old zoom while the camera is at 1x.
+- The README explains which APK to download (#30, thanks @KXPN).
+
 ## [1.2.9] - 2026-12-07
 
 ### Added

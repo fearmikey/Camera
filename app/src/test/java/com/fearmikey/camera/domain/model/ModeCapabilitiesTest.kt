@@ -187,6 +187,11 @@ class ModeCapabilitiesTest {
         assertFalse(caps(CameraMode.PHOTO, UserPreferences(hdrPhoto = true, lightMode = LightMode.NONE)).zoomEnhanceApplies)
         // Auto Night only takes over in the dark; the switch doesn't flicker with the light.
         assertTrue(caps(CameraMode.PHOTO, UserPreferences(lightMode = LightMode.AUTO_NIGHT_SIGHT), dark = true).zoomEnhanceApplies)
+        // A phone that failed the setup's check doesn't get the switch at all.
+        val failed = caps(CameraMode.PHOTO, UserPreferences(zoomEnhance = true, zoomEnhanceSupport = FeatureSupport.UNAVAILABLE))
+        assertFalse(failed.showsZoomEnhance)
+        assertFalse(failed.zoomEnhanceApplies)
+        assertTrue(caps(CameraMode.PHOTO, UserPreferences(zoomEnhanceSupport = FeatureSupport.AVAILABLE)).showsZoomEnhance)
     }
 
     @Test

@@ -78,11 +78,17 @@ class PortraitFaceFrame(
  *
  * Pets and things: while no face is in view (or the face found is not backed up by the person
  * network, like a dog's) the depth thread also works out what the photo would keep sharp (the
- * subject found by distance), and the overlays use that instead of the people-only network. It fits only while the picture has not moved since its frame, so after
- * a movement the blur waits for the next depth run, which then starts as soon as the picture
- * is still. Slow movement counts too once it adds up ([PictureDrift]): a pan under the
- * movement threshold used to keep a subject seconds old, so the blur trailed over the subject
- * and smeared. With no face in view and no subject for the current frame (before the first
+ * subject found by distance), and the overlays use that instead of the people-only network.
+ * It fits only while nothing but the camera has moved since its frame and the picture is still
+ * about where it was: after something in the picture moved, or the picture went elsewhere, the
+ * blur waits for the next depth run, which then starts as soon as the picture is still; after
+ * the hand only shook, it comes back with the next still frame. Slow movement counts too once the picture has drifted away from where it was
+ * ([PictureDrift], which follows the picture's position, so a hand's shake back and forth does
+ * not count): a pan under the movement threshold used to keep a subject seconds old, so the
+ * blur trailed over the subject and smeared. Each depth run is told where the one before focused while the scene is the same
+ * ([PictureDrift.sameScene]), and stays on what is still at that distance: found afresh every
+ * time, the subject jumped between two things about as good (a mug and the lamp behind it)
+ * while nothing moved. With no face in view and no subject for the current frame (before the first
  * depth run, after a movement or a turn of the phone) there is no overlay at all: the
  * people-only network would find nobody and blur the whole frame.
  *
@@ -119,28 +125,35 @@ class PortraitFaceAnalyzer(
     /**
      * The depth thread's result for a frame taken at [frameTimeNs]: valid for frames turned by the
      * same [extra] rotation. [farness] grades the blur (null = no usable range); [subject] (no
-     * person's face was in view) is what the photo would keep sharp, null if none. [drift] is
-     * the picture's drift total ([PictureDrift]) at that frame.
+     * person's face was in view) is what the photo would keep sharp, null if none, and [focus]
+     * the distance it is at (for the next run, see [estimateDepth]; negative without a
+     * subject). [drift] is where the picture was at that frame ([PictureDrift]).
      */
     private class PreviewDepth(
         val farness: FloatArray?,
         val subject: FloatArray?,
+        val focus: Float,
         val extra: Int,
         val frameTimeNs: Long,
-        val drift: Double,
+        val drift: PictureDrift.Mark,
     ) {
         companion object {
-            /** Splits nativePortraitPreviewDepth's {w, h, farness...}[{w, h, subject...}]. */
-            fun parse(values: FloatArray, extra: Int, frameTimeNs: Long, drift: Double): PreviewDepth? {
+            /** Splits nativePortraitPreviewDepth's {w, h, farness...}[{w, h, subject..., focus}]. */
+            fun parse(values: FloatArray, extra: Int, frameTimeNs: Long, drift: PictureDrift.Mark): PreviewDepth? {
                 if (values.size < 2) return null
                 val farEnd = 2 + values[0].toInt() * values[1].toInt()
                 if (farEnd > values.size) return null
                 val farness = if (farEnd > 2) values.copyOfRange(0, farEnd) else null
-                val subject = if (values.size > farEnd + 2) {
+                var subject: FloatArray? = null
+                var focus = -1f
+                if (values.size > farEnd + 2) {
                     val end = farEnd + 2 + values[farEnd].toInt() * values[farEnd + 1].toInt()
-                    if (end == values.size) values.copyOfRange(farEnd, end) else null
-                } else null
-                return PreviewDepth(farness, subject, extra, frameTimeNs, drift)
+                    if (end + 1 == values.size) {
+                        subject = values.copyOfRange(farEnd, end)
+                        focus = values[end]
+                    }
+                }
+                return PreviewDepth(farness, subject, focus, extra, frameTimeNs, drift)
             }
         }
     }
@@ -158,16 +171,28 @@ class PortraitFaceAnalyzer(
     private var cachedGeometry: Geometry? = null
     private var cachedKey = 0L
     private val motionState = FloatArray(NativeVisionBridge.FRAME_MOTION_STATE_SIZE)
+    private val motionShift = FloatArray(2)
     private var lastMotionSampleNs = 0L
     private val recentSpeeds = DoubleArray(3)
     private var recentSpeedIndex = 0
     private var moving = false
-    /** Slow movement adding up (a pan under MOTION_START): see [PictureDrift]. */
+    /** Where the picture has drifted to (a pan under MOTION_START too): see [PictureDrift]. */
     private val drift = PictureDrift()
 
     /** Timestamp of the last frame in which the picture moved (or the blur was paused). */
     @Volatile
     private var lastUnsteadyFrameNs = Long.MIN_VALUE
+
+    /**
+     * Timestamp of the last frame in which something other than the camera may have moved: a
+     * moving frame whose fastest part outran the picture as a whole ([isLocalMotion]: a person
+     * or a pet moving, perhaps the subject itself), or one that was not followed at all (paused,
+     * a gap between frames). A subject by depth from before it is not used again; after a
+     * movement of the camera alone it is, once the picture is back within [PictureDrift.LIMIT]
+     * of where it was (a hand's shake at 2x zoom crosses MOTION_START again and again).
+     */
+    @Volatile
+    private var lastSceneChangeNs = Long.MIN_VALUE
     private val motionSamples = AtomicInteger(0)
     private val movingSamples = AtomicInteger(0)
 
@@ -198,6 +223,7 @@ class PortraitFaceAnalyzer(
 
     // Blur thread only.
     private var blurPrepared = false
+    private var blurStateLogged = ""
     private var hintSession: PerformanceHintManager.Session? = null
     private var lastPublishMs = 0L
     private var statFrames = 0
@@ -244,7 +270,7 @@ class PortraitFaceAnalyzer(
             if (wantBlur) {
                 val small = raw.uprightCopy(BLUR_MAX_SIDE, rotation + extra)
                 val frameTimeNs = image.imageInfo.timestamp
-                val frameDrift = drift.total
+                val frameDrift = drift.mark
                 if (!blurWorker.submit { renderBlur(small, extra, frame, frameTimeNs, frameDrift) }) small.recycle()
             }
             if (wantDepth) {
@@ -253,8 +279,27 @@ class PortraitFaceAnalyzer(
                 // The latest heads, turned like the depth frame (the face thread found them in
                 // such an upright copy and turned them back by `extra` for the viewfinder).
                 val heads = synchronized(lock) { faces }.map { if (extra == 0) it else rotateNormalized(it, extra) }
-                val frameDrift = drift.total
-                if (!depthWorker.submit { estimateDepth(small, extra, frameTimeNs, frameDrift, heads) }) small.recycle()
+                val frameDrift = drift.mark
+                // Where the previous run focused, while this is still the scene it saw: the
+                // new subject is then the same thing again, not whichever of two about as
+                // good wins this frame.
+                val last = depth
+                val previousFocus = last
+                    ?.takeIf { it.extra == extra && PictureDrift.sameScene(frameDrift, it.drift) }
+                    ?.focus ?: -1f
+                if (last != null && last.focus >= 0f && previousFocus < 0f) {
+                    // Beside the native line per depth run: why that run starts afresh.
+                    Log.i(
+                        TAG,
+                        if (last.extra != extra) "Focus not kept: the phone was turned"
+                        else "Focus not kept: the picture moved %.2f long sides since".format(
+                            PictureDrift.distance(frameDrift, last.drift)
+                        )
+                    )
+                }
+                if (!depthWorker.submit { estimateDepth(small, extra, frameTimeNs, frameDrift, heads, previousFocus) }) {
+                    small.recycle()
+                }
             }
             if (wantFaces) {
                 val upright = raw.uprightCopy(MAX_SIDE, rotation + extra)
@@ -277,29 +322,48 @@ class PortraitFaceAnalyzer(
         val moved = try {
             val plane = image.planes.firstOrNull()
             if (plane == null || plane.pixelStride != 4 || !plane.buffer.isDirect) return
-            NativeVisionBridge.nativeFrameMotion(plane.buffer, image.width, image.height, plane.rowStride, motionState)
+            NativeVisionBridge.nativeFrameMotion(
+                plane.buffer, image.width, image.height, plane.rowStride, motionState, motionShift
+            )
         } catch (e: Exception) {
             return
         }
         val seconds = (time - lastMotionSampleNs) / 1e9
         lastMotionSampleNs = time
+        if (moved >= 0f && seconds > MOTION_MAX_GAP_S) {
+            // Frames went missing: whatever happened in between was not followed.
+            drift.add(Double.NaN, Double.NaN, moved.toDouble())
+            lastSceneChangeNs = time
+        }
         if (moved < 0f || seconds <= 0.0 || seconds > MOTION_MAX_GAP_S) return
         // The median of the last three: one odd frame (a flicker of the light, a dropped
         // frame) neither hides the blur nor brings it back.
         recentSpeeds[recentSpeedIndex++ % recentSpeeds.size] = moved / seconds
         val speed = recentSpeeds.sorted()[recentSpeeds.size / 2]
+        val wasMoving = moving
         moving = speed > if (moving) MOTION_STOP else MOTION_START
-        drift.add(speed, seconds)
+        if (moving != wasMoving) {
+            Log.i(TAG, if (moving) "Picture moving (%.2f long sides/s)".format(speed) else "Picture still")
+        }
+        // Where the picture is now: its shift as a whole, so shake back and forth cancels out.
+        val dx = motionShift[0].toDouble()
+        val dy = motionShift[1].toDouble()
+        drift.add(dx, dy, moved.toDouble())
         motionSamples.incrementAndGet()
         if (moving) {
             movingSamples.incrementAndGet()
-            markUnsteady(time)
+            markUnsteady(time, sceneChanged = isLocalMotion(moved.toDouble(), dx, dy))
         }
     }
 
-    /** Analysis thread: the overlays of frames up to [frameTimeNs] are not to be shown. */
-    private fun markUnsteady(frameTimeNs: Long) {
+    /**
+     * Analysis thread: the overlays of frames up to [frameTimeNs] are not to be shown; with
+     * [sceneChanged] something other than the camera may have moved, so neither is a subject
+     * by depth found before it (see [lastSceneChangeNs]).
+     */
+    private fun markUnsteady(frameTimeNs: Long, sceneChanged: Boolean = true) {
         lastUnsteadyFrameNs = frameTimeNs
+        if (sceneChanged) lastSceneChangeNs = frameTimeNs
         // A subject by depth no longer fits: the next depth run starts once the picture is still.
         if (depth?.subject != null) nextDepthAtMs = 0L
         synchronized(lock) {
@@ -323,9 +387,13 @@ class PortraitFaceAnalyzer(
     /**
      * Depth thread: how far the background of [small] (recycled here, taken at [frameTimeNs]) is
      * from the subject, and without a person's face among [heads] (normalized to [small]) also
-     * what that subject is.
+     * what that subject is. [previousFocus] is the last run's [PreviewDepth.focus] if that run
+     * saw this scene (else negative): what is still at that distance stays the subject.
      */
-    private fun estimateDepth(small: Bitmap, extra: Int, frameTimeNs: Long, frameDrift: Double, heads: List<RectF>) {
+    private fun estimateDepth(
+        small: Bitmap, extra: Int, frameTimeNs: Long, frameDrift: PictureDrift.Mark, heads: List<RectF>,
+        previousFocus: Float,
+    ) {
         val started = SystemClock.elapsedRealtime()
         val values = try {
             if (!depthPrepared) {
@@ -337,7 +405,7 @@ class PortraitFaceAnalyzer(
                     b[i * 4] = h.left; b[i * 4 + 1] = h.top; b[i * 4 + 2] = h.right; b[i * 4 + 3] = h.bottom
                 }
             }
-            NativeVisionBridge.nativePortraitPreviewDepth(small, boxes)
+            NativeVisionBridge.nativePortraitPreviewDepth(small, boxes, previousFocus)
         } finally {
             small.recycle()
         }
@@ -359,6 +427,15 @@ class PortraitFaceAnalyzer(
         val mapped = if (extra == 0) found else found.map { rotateNormalized(it, 360 - extra) }
         synchronized(lock) {
             if (closed || (mapped.isEmpty() && !hadFaces)) return
+            if (mapped.size != faces.size) {
+                Log.i(
+                    TAG,
+                    if (mapped.isEmpty()) "Faces: none"
+                    else "Faces: ${mapped.size}, main at %.2f,%.2f-%.2f,%.2f".format(
+                        mapped[0].left, mapped[0].top, mapped[0].right, mapped[0].bottom
+                    )
+                )
+            }
             hadFaces = mapped.isNotEmpty()
             faces = mapped
             geometry = frame
@@ -366,8 +443,15 @@ class PortraitFaceAnalyzer(
         }
     }
 
-    /** Blur thread: the background-blur overlay for [small] (recycled here, drift total [frameDrift]). */
-    private fun renderBlur(small: Bitmap, extra: Int, frame: Geometry, frameTimeNs: Long, frameDrift: Double) {
+    /** Blur thread: what the overlay shows, logged when it changes (to trace a blur that jumps). */
+    private fun logBlurState(state: String, detail: String = "") {
+        if (state == blurStateLogged) return
+        blurStateLogged = state
+        Log.i(TAG, "Overlay: $state$detail")
+    }
+
+    /** Blur thread: the background-blur overlay for [small] (recycled here, the picture at [frameDrift]). */
+    private fun renderBlur(small: Bitmap, extra: Int, frame: Geometry, frameTimeNs: Long, frameDrift: PictureDrift.Mark) {
         if (!blurPrepared) {
             blurPrepared = true
             try {
@@ -382,12 +466,14 @@ class PortraitFaceAnalyzer(
         val overlay = Bitmap.createBitmap(small.width, small.height, Bitmap.Config.ARGB_8888)
         val current = depth?.takeIf { it.extra == extra }
         // Without a person's face, the subject by depth is what the photo keeps sharp (the
-        // depth run only returns one then); it fits while nothing has moved since its frame,
-        // neither quickly (lastUnsteadyFrameNs) nor slowly adding up (a slow pan, PictureDrift:
-        // the subject would stay where it was seconds ago and the blur trail over it).
+        // depth run only returns one then); it fits while nothing but the camera has moved since
+        // its frame (lastSceneChangeNs) and the picture is within PictureDrift.LIMIT of where it
+        // was then (a slow pan: the subject would stay where it was seconds ago and the blur
+        // trail over it; a hand's shake back and forth comes back). While the picture moves the
+        // overlay is hidden all the same (lastUnsteadyFrameNs, below).
         // A stale one: no overlay until the next depth run.
         val drifted = current?.subject != null && !PictureDrift.fits(frameDrift, current.drift)
-        val subject = current?.subject?.takeIf { current.frameTimeNs > lastUnsteadyFrameNs && !drifted }
+        val subject = current?.subject?.takeIf { current.frameTimeNs > lastSceneChangeNs && !drifted }
         // No face and no subject by depth for this frame (none yet, a stale one, or the map is
         // for the phone turned the other way): the people-only network would find nothing to
         // keep sharp and blur the whole frame (issue #6). No overlay until a depth run for the
@@ -395,9 +481,21 @@ class PortraitFaceAnalyzer(
         val noSubject = subject == null && prepareDepth != null && synchronized(lock) { faces.isEmpty() }
         if ((current?.subject != null && subject == null) || noSubject) {
             // (A fresh map that simply found no subject waits for the usual rest instead.)
-            if (noSubject && (current == null || current.frameTimeNs <= lastUnsteadyFrameNs || drifted)) nextDepthAtMs = 0L
+            if (noSubject && (current == null || current.frameTimeNs <= lastSceneChangeNs || drifted)) nextDepthAtMs = 0L
             // The blur thread is up (its model loaded above), so depth may start.
             firstOverlayDone = true
+            when {
+                current == null -> logBlurState("hidden: no depth for this view yet")
+                current.subject == null -> logBlurState("hidden: no face, and the depth found no subject")
+                // (The amount is that of the first hidden frame: it keeps growing.)
+                drifted -> logBlurState(
+                    "hidden: the subject is stale, the picture drifted",
+                    " (%.2f long sides since its frame of %d ms ago)".format(
+                        PictureDrift.distance(frameDrift, current.drift), (frameTimeNs - current.frameTimeNs) / 1_000_000
+                    )
+                )
+                else -> logBlurState("hidden: the subject is stale, something in the picture moved (or it was not followed)")
+            }
             small.recycle()
             overlay.recycle()
             synchronized(lock) {
@@ -434,12 +532,18 @@ class PortraitFaceAnalyzer(
                 Matrix().apply { postRotate(-extra.toFloat()) }, true
             ).also { if (it !== overlay) overlay.recycle() }
         }
+        val steady = frameTimeNs > lastUnsteadyFrameNs
+        logBlurState(
+            (if (subject != null) "subject by depth" else "people network, faces ${synchronized(lock) { faces.size }}") +
+                (if (current?.farness != null) ", graded" else ", uniform") +
+                (if (steady) "" else " (not shown: the picture moved since)")
+        )
         synchronized(lock) {
             if (closed) return
             blur = result
             geometry = frame
             // Shown only if nothing has moved since this overlay's frame was taken.
-            blurShown = frameTimeNs > lastUnsteadyFrameNs
+            blurShown = steady
             publishLocked()
         }
         firstOverlayDone = true
@@ -594,6 +698,21 @@ class PortraitFaceAnalyzer(
         const val MOTION_START = 0.15
         const val MOTION_STOP = 0.10
         const val MOTION_MAX_GAP_S = 1.0
+
+        /**
+         * A frame's movement that the picture's shift as a whole does not account for: its
+         * fastest part ([moved], long sides) went more than [LOCAL_MOTION_RATIO] times as far as
+         * the picture ([dx], [dy]) plus [LOCAL_MOTION_MARGIN]. Something moved in front of the
+         * camera. A shift that could not be measured is not local: it counts in full in
+         * [PictureDrift] instead. Checked with tools/portrait-harness/drift.cpp: shakes of up to
+         * 0.03 long sides at 2 to 6 Hz and pans never trip it, a thing crossing a still
+         * picture at 0.3 /s does.
+         */
+        fun isLocalMotion(moved: Double, dx: Double, dy: Double): Boolean =
+            dx.isFinite() && dy.isFinite() && moved > LOCAL_MOTION_RATIO * kotlin.math.hypot(dx, dy) + LOCAL_MOTION_MARGIN
+
+        const val LOCAL_MOTION_RATIO = 1.5
+        const val LOCAL_MOTION_MARGIN = 0.002
         const val DEPTH_REST_FACTOR = 3L
         const val DEPTH_MIN_REST_MS = 800L
         const val DEPTH_MAX_REST_MS = 3000L

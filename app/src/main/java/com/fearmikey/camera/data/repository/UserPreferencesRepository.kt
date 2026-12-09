@@ -1,6 +1,7 @@
 package com.fearmikey.camera.data.repository
 
 import android.content.Context
+import android.os.Build
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
@@ -56,7 +57,18 @@ class UserPreferencesRepository(private val context: Context) {
         val ASTRO_FRAMES = intPreferencesKey("astro_frames")
         val ASTRO_GAP_MS = longPreferencesKey("astro_gap_ms")
         val ASTRO_RAW = booleanPreferencesKey("astro_raw")
+        /** [deviceKey] of the phone the first-launch setup was finished on. */
+        val ONBOARDING_DEVICE = stringPreferencesKey("onboarding_device")
+        val ZOOM_ENHANCE_SUPPORT = stringPreferencesKey("zoom_enhance_support")
+        /** [deviceKey] of the phone [ZOOM_ENHANCE_SUPPORT] was measured on. */
+        val DEVICE_CHECK_DEVICE = stringPreferencesKey("device_check_device")
     }
+
+    /**
+     * The setup and its device check belong to one phone: preferences restored from a backup
+     * onto another model must not skip the setup there or carry its verdicts over.
+     */
+    private val deviceKey = "${Build.MANUFACTURER}/${Build.DEVICE}"
 
     private inline fun <reified T : Enum<T>> enumOr(value: String?, default: T): T =
         value?.let { runCatching { enumValueOf<T>(it) }.getOrNull() } ?: default
@@ -126,6 +138,12 @@ class UserPreferencesRepository(private val context: Context) {
                         gapMs = preferences[PreferencesKeys.ASTRO_GAP_MS] ?: d.gapMs,
                         saveRaw = preferences[PreferencesKeys.ASTRO_RAW] ?: d.saveRaw,
                     )
+                },
+                onboardingDone = preferences[PreferencesKeys.ONBOARDING_DEVICE] == deviceKey,
+                zoomEnhanceSupport = if (preferences[PreferencesKeys.DEVICE_CHECK_DEVICE] == deviceKey) {
+                    enumOr(preferences[PreferencesKeys.ZOOM_ENHANCE_SUPPORT], FeatureSupport.UNKNOWN)
+                } else {
+                    FeatureSupport.UNKNOWN
                 },
             )
         }
@@ -234,6 +252,22 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun updateZoomEnhance(enabled: Boolean) = put(PreferencesKeys.ZOOM_ENHANCE, enabled)
     suspend fun updateZoomEnhanceDetail(detail: ZoomEnhanceDetail) = put(PreferencesKeys.ZOOM_ENHANCE_DETAIL, detail.name)
     suspend fun updateZoomEnhanceDenoise(denoise: ZoomEnhanceDenoise) = put(PreferencesKeys.ZOOM_ENHANCE_DENOISE, denoise.name)
+
+    /** The first-launch setup was finished or skipped on this phone. */
+    suspend fun completeOnboarding() = put(PreferencesKeys.ONBOARDING_DEVICE, deviceKey)
+
+    /** Shows the setup again at the next launch (Settings > Run setup again). */
+    suspend fun resetOnboarding() {
+        context.dataStore.edit { it.remove(PreferencesKeys.ONBOARDING_DEVICE) }
+    }
+
+    /** The device check's verdict on Zoom Enhance for this phone. */
+    suspend fun updateZoomEnhanceSupport(support: FeatureSupport) {
+        context.dataStore.edit { p ->
+            p[PreferencesKeys.ZOOM_ENHANCE_SUPPORT] = support.name
+            p[PreferencesKeys.DEVICE_CHECK_DEVICE] = deviceKey
+        }
+    }
 
     suspend fun updateAstroConfig(config: AstroConfig) {
         context.dataStore.edit { p ->

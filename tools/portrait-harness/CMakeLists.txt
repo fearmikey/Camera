@@ -66,3 +66,11 @@ target_link_libraries(portrait_photo PRIVATE portrait_engine)
 target_compile_definitions(portrait_photo PRIVATE
         PORTRAIT_MODEL_FILE="${MODEL_FILE}"
         PORTRAIT_DEPTH_MODEL_FILE="${DEPTH_MODEL_FILE}")
+
+# The viewfinder's subject without a face over simulated hand-held frames, against the photo's
+# (see preview.cpp).
+add_executable(portrait_preview preview.cpp)
+target_link_libraries(portrait_preview PRIVATE portrait_engine)
+target_compile_definitions(portrait_preview PRIVATE
+        PORTRAIT_MODEL_FILE="${MODEL_FILE}"
+        PORTRAIT_DEPTH_MODEL_FILE="${DEPTH_MODEL_FILE}")

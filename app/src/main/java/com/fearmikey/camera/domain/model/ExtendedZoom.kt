@@ -25,22 +25,14 @@ object ExtendedZoom {
      * Highest zoom the UI offers for [mode] on a camera whose own maximum is [hardwareMax]:
      * [hardwareMax] times up to [MAX_EXTRA_CROP], rounded to a whole ratio and capped at
      * [MAX_RATIO] (30x -> 100x, 10x -> 33x, 8x -> 27x). Only rear Photo shots can crop their
-     * saved photo in every capture path, so other modes keep the camera's maximum.
+     * saved photo in every capture path, so other modes keep the camera's maximum. Reached by
+     * pinch (and the volume keys) only: the preset row ends at twice the longest lens
+     * (ZoomPolicy.rearPresets).
      */
     fun maxRatio(mode: CameraMode, isFront: Boolean, hardwareMax: Float): Float {
         if (mode != CameraMode.PHOTO || isFront || hardwareMax < 1f) return hardwareMax
         val extended = min(MAX_RATIO, (hardwareMax * MAX_EXTRA_CROP).roundToInt().toFloat())
         return max(hardwareMax, extended)
-    }
-
-    /**
-     * The zoom preset row for an extended range: the lens presets plus the top of the range
-     * ("100" on a Pixel Pro) when it is at least twice the longest preset.
-     */
-    fun presets(lensPresets: List<Float>, hardwareMax: Float, maxRatio: Float): List<Float> {
-        if (maxRatio <= hardwareMax + EPSILON) return lensPresets
-        val longest = lensPresets.maxOrNull() ?: 1f
-        return if (maxRatio >= 2f * longest) lensPresets + maxRatio else lensPresets
     }
 
     /** The zoom the camera applies itself: [ratio] up to its own [hardwareMax]. */

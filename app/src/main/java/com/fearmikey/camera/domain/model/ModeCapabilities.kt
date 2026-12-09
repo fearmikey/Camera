@@ -94,7 +94,7 @@ data class ModeCapabilities(
     val supportsSlowMotionSpeed: Boolean,
     /** Zoom can still change while recording (Camera2 recordings fix zoom at the start). */
     val supportsZoomWhileRecording: Boolean,
-    /** The Zoom Enhance switch is offered (Photo, rear camera). */
+    /** The Zoom Enhance switch is offered (Photo, rear camera, unless the phone failed its check). */
     val showsZoomEnhance: Boolean,
     /**
      * A shot here can get a Zoom Enhance copy (when it is on and the zoom is far enough): only
@@ -173,9 +173,10 @@ data class ModeCapabilities(
                     staticPipeline == CapturePipeline.SLOW_MO || staticPipeline == CapturePipeline.TIME_LAPSE,
                 supportsSlowMotionSpeed = mode == CameraMode.SLOW_MO,
                 supportsZoomWhileRecording = !camera2Recording,
-                showsZoomEnhance = mode == CameraMode.PHOTO && rear,
+                showsZoomEnhance = mode == CameraMode.PHOTO && rear &&
+                    prefs.zoomEnhanceSupport != FeatureSupport.UNAVAILABLE,
                 zoomEnhanceApplies = mode == CameraMode.PHOTO && rear && staticPipeline == CapturePipeline.PHOTO &&
-                    prefs.resolution == ResolutionMode.MP_12,
+                    prefs.resolution == ResolutionMode.MP_12 && prefs.zoomEnhanceSupport != FeatureSupport.UNAVAILABLE,
             )
         }
 

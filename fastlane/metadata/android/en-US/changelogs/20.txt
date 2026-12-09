@@ -1,0 +1,7 @@
+• New Astro (star trails) and Scan (documents) modes
+• Lens switching for lenses outside the default camera
+• Photo zooms up to 100x; Zoom Enhance merges a burst and is faster
+• First-launch setup for permissions and the power-button shortcut
+• Faster HDR; steadier Portrait live blur without a face
+• Fixed: HDR on Qualcomm CamX, lock-screen launch, black viewfinder after the gallery
+Thanks @theogatsios and @KXPN

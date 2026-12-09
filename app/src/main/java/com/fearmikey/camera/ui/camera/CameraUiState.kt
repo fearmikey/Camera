@@ -75,6 +75,13 @@ data class ZoomUiState(
     val target: Float? = null,
 )
 
+/** The first-launch setup's device check (CameraViewModel.deviceCheck): progress, then the result. */
+data class DeviceCheckUiState(
+    val running: Boolean = false,
+    val step: com.fearmikey.camera.domain.model.DeviceCheckStep? = null,
+    val report: com.fearmikey.camera.domain.model.DeviceReport? = null,
+)
+
 @Stable
 data class CameraUiState(
     val captureType: CaptureType = CaptureType.PHOTO,
@@ -101,6 +108,8 @@ data class CameraUiState(
     val proConfig: ProConfig = ProConfig(),
     val capabilities: CameraHardwareCapabilities? = null,
     val userPreferences: UserPreferences = UserPreferences(),
+    /** [userPreferences] holds the stored values, not the defaults it starts with (MainActivity waits for it before choosing between the setup and the camera). */
+    val preferencesLoaded: Boolean = false,
     val showSettingsSheet: Boolean = false,
     val isFrontCamera: Boolean = false,
     /** Exposure compensation in device steps (see capabilities.exposureStep). */

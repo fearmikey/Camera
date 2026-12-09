@@ -53,10 +53,41 @@ picture moving, and a summary; `--start` and `--stop` try other thresholds. A sc
 overstates the movement a little, because the app's own overlay and face brackets move in it.
 
 Without a face, what the overlay keeps sharp is the subject from the depth network, which runs
-only every second or so; slow movement under the thresholds adds up meanwhile (`PictureDrift.kt`).
-`build/portrait_drift [noise sigma] [floor] [limit]` pans a synthetic scene at several speeds
-and prints how long a subject stays trusted and how far the picture has moved by then, with and
-without the drift limit (no photos or models needed).
+only every second or so; meanwhile the picture's position is followed (`PictureDrift.kt`, from
+`frameMotion`'s signed shift of the whole picture), so a slow pan retires the subject while a
+hand's shake back and forth does not. `build/portrait_drift [noise sigma] [limit]` moves a
+synthetic scene along pans, shakes (a few hundredths of the frame, 2 to 6 times a second) and
+with a thing crossing a still picture, and prints per path how long a subject stayed trusted
+under the movement-only rule and the old running speed total, and under the position rule the
+share of time it fits and is shown and the worst real misplacement while shown (no photos or
+models needed).
+
+## The viewfinder's subject without a face
+
+The photo finds its subject once, from the full picture. The viewfinder finds it again in every
+depth run, from a 256 px copy of the frame, and each run is told where the one before focused
+(`portrait::PreviewFocus`) so that it stays on the same thing. `build/portrait_preview` checks
+that on a photo:
+
+```
+build/portrait_preview photos/PORTRAIT_ORIGINAL_x.jpg out/x [frames] [--no-memory]
+```
+
+It makes a hand-held viewfinder out of the photo (each frame a crop shifted by up to 1.5% of the
+frame, with its own noise and exposure), runs the app's preview code on every frame as if no face
+had been found, and prints how much of each frame is kept sharp and how well that matches what
+the photo keeps sharp (intersection over union). `out/x_frames.jpg` shows the photo's subject and
+then each frame's in red. A share that jumps from frame to frame is a blur that jumps in the
+viewfinder; `--no-memory` finds every frame's subject afresh, which shows what the memory
+steadies. A second line gives each frame's focus between the far (0) and the near end (100) of
+its depth: a jump there is another thing in focus, a share that moves without it is the same
+thing drawn larger or smaller (a railing at the subject's distance joining it). A third line
+gives, per frame, the best other distance in the vote for the focus and its score in percent of
+the winner's (`73@12`; `n` = the network's guess was taken instead of a vote): near 100 the two
+are tied and the next frame may choose the other. The app logs the same for every depth run
+(`adb logcat -s VisionNDK`, lines starting `Portrait preview depth:`). Pets filling the frame are steady either way: the scenes to try are small things on a
+table or in a hand, with something else at another distance behind them. It is not part of
+`run.sh`.
 
 ## Test photos
 

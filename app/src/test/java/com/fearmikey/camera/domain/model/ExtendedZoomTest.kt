@@ -29,17 +29,6 @@ class ExtendedZoomTest {
     }
 
     @Test
-    fun presetsGainTheTopOfAnExtendedRange() {
-        val pixel = listOf(0.5f, 1f, 2f, 5f)
-        assertEquals(pixel + 100f, ExtendedZoom.presets(pixel, 30f, 100f))
-        // Not extended: unchanged.
-        assertEquals(pixel, ExtendedZoom.presets(pixel, 30f, 30f))
-        // Too close to the longest preset to be worth a button.
-        assertEquals(listOf(1f, 10f), ExtendedZoom.presets(listOf(1f, 10f), 10f, 15f))
-        assertEquals(listOf(1f, 2f, 27f), ExtendedZoom.presets(listOf(1f, 2f), 8f, 27f))
-    }
-
-    @Test
     fun zoomSplitsIntoTheCamerasZoomAndAnExtraCrop() {
         assertEquals(20f, ExtendedZoom.hardwareRatio(20f, 30f))
         assertEquals(1f, ExtendedZoom.extraCrop(20f, 30f))

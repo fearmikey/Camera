@@ -1106,7 +1106,7 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
             if (subjectProb.empty()) return;
             networkTime = millisSince(t0);
             const auto t1 = std::chrono::steady_clock::now();
-            portrait::renderPreviewOverlay(in.mat(), subjectProb, strength, out.mat(), &farMat);
+            portrait::renderPreviewOverlay(in.mat(), subjectProb, strength, out.mat(), &farMat, !subjectMat.empty());
             overlayTime = millisSince(t1);
             ok = true;
         });
@@ -1135,11 +1135,14 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
 // depth shows no usable range), and when [faceBoxes] (normalized {l, t, r, b, ...} found in
 // this frame; null or empty = none) is empty or the person network does not mark its main
 // face, also what the photo would keep sharp (portrait::previewSubject), appended as
-// {width, height, values...}; the farness is then measured from that subject. Runs both networks, so it is far slower than a
+// {width, height, values..., focus}; the farness is then measured from that subject's depth of
+// field. [previousFocus] is the focus returned with the subject of the previous run when that
+// was for the same scene, else negative: what is still at that distance stays the subject
+// (portrait::PreviewFocus::level). Runs both networks, so it is far slower than a
 // preview frame. Null without the models, on failure, or when there is neither.
 JNIEXPORT jfloatArray JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortraitPreviewDepth(
-        JNIEnv* env, jobject, jobject frame, jfloatArray faceBoxes) {
+        JNIEnv* env, jobject, jobject frame, jfloatArray faceBoxes, jfloat previousFocus) {
     const std::vector<cv::Rect2f> faces = readFaceBoxes(env, faceBoxes);
     LockedBitmap in(env, frame);
     if (!in.ok()) return nullptr;
@@ -1149,24 +1152,38 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
         if (subjectProb.empty()) return nullptr;
         const cv::Mat disparity = portrait::previewDisparity(in.mat());
         if (disparity.empty()) return nullptr;
-        const cv::Mat subject = portrait::previewSubject(in.mat(), subjectProb, disparity, faces);
-        const cv::Mat far = portrait::previewFarness(subject.empty() ? subjectProb : subject, disparity, in.mat().size());
-        static int runs = 0;
-        if (runs++ % 10 == 0) {
-            LOGI("Portrait preview depth: %.0f ms, %s, %s", millisSince(t0), far.empty() ? "no usable range" : "graded",
-                 subject.empty() ? "people" : "subject by depth");
-        }
+        portrait::PreviewFocus focus;
+        focus.level = previousFocus;
+        portrait::PreviewChoice choice;
+        const cv::Mat subject = portrait::previewSubject(in.mat(), subjectProb, disparity, faces, &focus, &choice);
+        const cv::Mat far = portrait::previewFarness(subject.empty() ? subjectProb : subject, disparity, in.mat().size(),
+                                                     subject.empty() ? nullptr : &focus);
+        // Every run (about one a second while Portrait is open): how the subject was chosen,
+        // so a blur that changes while nothing moves can be traced. Levels in percent of the
+        // frame's depth range (100 = nearest), -1 = none.
+        const auto percent = [](float level) { return level < 0 ? -1 : cvRound(level * 100.f); };
+        LOGI("Portrait preview depth: %.0f ms, %s, %s: focus %d (was %d), vote %d, rival %d at %d%%, guess %d "
+             "(agreement %d%%), kept %d%%, faces %d",
+             millisSince(t0), far.empty() ? "no usable range" : "graded",
+             subject.empty() ? (choice.person ? "people (the network backs a face)" : "no subject")
+                             : (choice.network ? "subject by network + depth" : "subject by depth"),
+             percent(choice.level), percent(choice.previous), percent(choice.vote), percent(choice.rival),
+             cvRound(choice.rivalScore * 100.f), percent(choice.guess), percent(choice.agreement),
+             cvRound(choice.kept * 100.f), static_cast<int>(faces.size()));
         if (far.empty() && subject.empty()) return nullptr;
 
         std::vector<jfloat> packed;
-        packed.reserve(far.total() + subject.total() + 4);
+        packed.reserve(far.total() + subject.total() + 5);
         if (far.empty()) {
             packed.push_back(0.f);
             packed.push_back(0.f);
         } else {
             packMap(far, packed);
         }
-        if (!subject.empty()) packMap(subject, packed);
+        if (!subject.empty()) {
+            packMap(subject, packed);
+            packed.push_back(focus.level);
+        }
         jfloatArray result = env->NewFloatArray(static_cast<jsize>(packed.size()));
         if (result) env->SetFloatArrayRegion(result, 0, static_cast<jsize>(packed.size()), packed.data());
         return result;
@@ -1180,11 +1197,14 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativePortra
 // long side: the fastest-moving part of a 4 x 4 grid, so a person moving in front of a still
 // room counts as much as the whole view panning. [rgba] is the frame's RGBA_8888 plane (a
 // direct buffer, rows [rowStride] bytes apart); [state] (portrait::kFrameMotionStateSize
-// floats, the caller's, zeroed to start over) carries the previous frame's thumbnail. -1 for
-// the first frame, a new frame size, or bad arguments. See portrait::frameMotion.
+// floats, the caller's, zeroed to start over) carries the previous frame's thumbnail. [shift]
+// (2 floats, may be null) receives the whole picture's signed shift in long sides, NaN when
+// unknown. -1 for the first frame, a new frame size, or bad arguments. See
+// portrait::frameMotion.
 JNIEXPORT jfloat JNICALL
 Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameMotion(
-        JNIEnv* env, jobject, jobject rgba, jint width, jint height, jint rowStride, jfloatArray state) {
+        JNIEnv* env, jobject, jobject rgba, jint width, jint height, jint rowStride, jfloatArray state,
+        jfloatArray shift) {
     constexpr int kStateSize = portrait::kFrameMotionStateSize;
     auto* pixels = static_cast<uint8_t*>(rgba ? env->GetDirectBufferAddress(rgba) : nullptr);
     if (!pixels || width < 64 || height < 64 || rowStride < width * 4 || !state) return -1.f;
@@ -1201,9 +1221,14 @@ Java_com_fearmikey_camera_data_engine_processing_NativeVisionBridge_nativeFrameM
         } else {
             previous.clear();
         }
-        const float moved = portrait::frameMotion(frame, previous);
+        cv::Point2f picture;
+        const float moved = portrait::frameMotion(frame, previous, &picture);
         if (previous.size() <= static_cast<size_t>(kStateSize)) {
             env->SetFloatArrayRegion(state, 0, static_cast<jsize>(previous.size()), previous.data());
+        }
+        if (shift && env->GetArrayLength(shift) >= 2) {
+            const jfloat xy[2] = {picture.x, picture.y};
+            env->SetFloatArrayRegion(shift, 0, 2, xy);
         }
         return moved;
     } catch (const std::exception& e) {

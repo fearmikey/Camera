@@ -82,19 +82,55 @@ void renderBokeh(cv::Mat& rgba, const std::vector<cv::Rect2f>& faces, float stre
 //              blur grows with distance as in the photo (about a third of the spread at the
 //              subject's distance, all of it at the far end); without it (or when empty)
 //              the whole background gets the full spread.
+//  byDepth     subjectProb is previewSubject's (no face): it is used as it is, so the blur
+//              comes in as gradually as that subject fades out where the distance slopes (a
+//              table running away from the thing on it), as in the photo; the people-only
+//              network's probability is a decision around 0.5 instead. The graded blur then
+//              starts lower too, like the photo's outside a depth of field.
 void renderPreviewOverlay(const cv::Mat& rgba, const cv::Mat& subjectProb, float strength, cv::Mat& overlay,
-                          const cv::Mat* farness = nullptr);
+                          const cv::Mat* farness = nullptr, bool byDepth = false);
+
+// The distance previewSubject put in focus, for previewFarness and for its own next call.
+struct PreviewFocus {
+    // Where that distance lies in the frame's depth range: 0 (far end) .. 1 (near end); under
+    // 0 = none. Comparable between frames of the same scene, which the disparity itself (any
+    // scale and offset per frame) is not.
+    float level = -1.f;
+    // The same in that frame's disparity: the distance in focus and the range from it to the
+    // far end (0 = none).
+    float disparity = 0.f;
+    float range = 0.f;
+};
+
+// How previewSubject came to its subject, for the log and the harness: a blur that changes
+// while nothing moves is one of these changing. Levels as PreviewFocus::level, under 0 = none.
+struct PreviewChoice {
+    float previous = -1.f;   // the focus it was given
+    float guess = -1.f;      // focus of the network's guess, when the depth of field agrees with it
+    float agreement = -1.f;  // that agreement (intersection over union; under 0 = no guess at all)
+    float vote = -1.f;       // focus of the vote, when it was asked
+    float rival = -1.f;      // the vote's best distance that is another thing than its winner
+    float rivalScore = 0.f;  // and its score as a share of the winner's (1 = a tie)
+    float level = -1.f;      // the focus taken
+    bool network = false;    // the guess was taken
+    bool person = false;     // no subject by depth: the person network backs a face
+    float kept = 0.f;        // share of the frame kept sharp
+};
 
 // What grades the live preview's blur: how far the scene behind the people is from them, 0
 // (their distance) .. 1 (the far end of this background), CV_32F, small and smooth. The
 // depth under the people themselves is replaced by that of the background around them, so
 // the map can be reused for later frames while they move (the depth network is too slow to
 // run on every frame).
-//  subjectProb person probability of the same frame (portrait::personProbability).
+//  subjectProb person probability of the same frame (portrait::personProbability), or
+//              previewSubject's result with its focus.
 //  disparity   portrait::relativeDisparity of that frame.
 //  frameSize   the frame's size (only its shape matters).
+//  focus       optional: what previewSubject returned with that subject. The farness is then
+//              measured from the edge of its depth of field, as the photo's is.
 // Empty when the depth shows no usable range (see renderBokeh's disparity).
-cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize);
+cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv::Size frameSize,
+                       const PreviewFocus* focus = nullptr);
 
 // What the photo would keep sharp when nobody's face is in the frame (a pet, a thing): the
 // subject found by distance as renderBokeh finds it without faces (subjectProb's guess merged
@@ -107,9 +143,21 @@ cv::Mat previewFarness(const cv::Mat& subjectProb, const cv::Mat& disparity, cv:
 //  faces       normalized head boxes found in that frame: with any, only when the network does
 //              not mark the main one (the photo ignores such faces, see Stats::facesIgnored),
 //              else empty.
+//  focus       optional, in and out. In: the focus of the previous call for the same scene
+//              (level under 0 = none). The photo finds its subject once; the viewfinder finds
+//              it again every second or so, and where two things are about as good a subject
+//              (the mug in the middle, the lamp behind it that the people-only network half
+//              takes for a person) each run chose for itself, so the blur jumped between them
+//              while nothing moved. With a previous focus, what is still at that distance
+//              stays the subject: the network's guess is only taken when it is at that
+//              distance, and the vote for the distance in the middle of the frame leans
+//              towards it. When nothing is there any more, the choice is made afresh.
+//              Out: this subject's focus (none when the result is empty).
+//  choice      optional, out: how the subject was chosen.
 // Empty when the depth shows no subject.
 cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv::Mat& disparity,
-                       const std::vector<cv::Rect2f>& faces = {});
+                       const std::vector<cv::Rect2f>& faces = {}, PreviewFocus* focus = nullptr,
+                       PreviewChoice* choice = nullptr);
 
 // How far the picture moved between the previous frame given with this `state` and `rgba`
 // (CV_8UC4, any size from 64 px), as a fraction of the frame's long side: the fastest-moving
@@ -119,8 +167,13 @@ cv::Mat previewSubject(const cv::Mat& rgba, const cv::Mat& subjectProb, const cv
 //  state  the caller's, kept between calls: the previous frame as a 64 px gray thumbnail
 //         ({width, height, values...}, at most kFrameMotionStateSize floats). Empty or
 //         zeroed = start over.
+//  shift  optional, out: how far the picture as a whole moved, signed, in long sides (x to the
+//         right, y down, in the frame's own orientation): the median of the grid's cells, so
+//         a hand's shake back and forth adds up to nothing while a pan adds up. NaN when
+//         unknown (no previous frame, too little texture, or a jump of more than about a
+//         pixel of the 64 px thumbnail, about half a long side per second at 30 fps).
 // Returns -1 when there is nothing to compare with (first frame, new frame shape, tiny frame).
-float frameMotion(const cv::Mat& rgba, std::vector<float>& state);
+float frameMotion(const cv::Mat& rgba, std::vector<float>& state, cv::Point2f* shift = nullptr);
 constexpr int kFrameMotionStateSize = 2 + 64 * 64;
 
 }  // namespace portrait

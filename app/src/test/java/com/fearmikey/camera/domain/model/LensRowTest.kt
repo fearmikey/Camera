@@ -97,16 +97,48 @@ class LensRowTest {
     @Test
     fun rowCombinesLensesAndPresetsByFieldOfView() {
         val extras = listOf(RearLens("2", 0.6f, 8f), RearLens("4", 3.1f, 8f))
-        val row = LensRow.entries(extras, mainPresets = listOf(1f, 2f, 3f, 10f), mainLabelScale = 1f)
-        assertEquals(listOf("2", null, null, "4", null), row.map { it.lensId })
+        // The default camera has a 10x telephoto of its own, so its row already ends at 20.
+        val row = LensRow.entries(extras, mainPresets = listOf(1f, 2f, 3f, 10f, 20f), mainLabelScale = 1f, mainLongestLens = 10f)
+        assertEquals(listOf("2", null, null, "4", null, null), row.map { it.lensId })
         // The 3x crop gives way to the 3.1x telephoto lens.
-        assertEquals(listOf(0.6f, 1f, 2f, 3.1f, 10f), row.map { it.label })
-        assertEquals(listOf(1f, 1f, 2f, 1f, 10f), row.map { it.ratio })
+        assertEquals(listOf(0.6f, 1f, 2f, 3.1f, 10f, 20f), row.map { it.label })
+        assertEquals(listOf(1f, 1f, 2f, 1f, 10f, 20f), row.map { it.ratio })
+    }
+
+    @Test
+    fun rowEndsAtTwiceAnExtraTelephotoThatIsTheLongestLens() {
+        // The default camera has no telephoto (its row ends at its 2x crop); a 3.2x one is listed apart.
+        val extras = listOf(RearLens("2", 0.6f, 8f), RearLens("4", 3.2f, 8f))
+        val row = LensRow.entries(extras, mainPresets = listOf(1f, 2f), mainLabelScale = 1f, mainLongestLens = 1f)
+        assertEquals(listOf("2", null, null, "4", "4"), row.map { it.lensId })
+        assertEquals(listOf(0.6f, 1f, 2f, 3.2f, 6.4f), row.map { it.label })
+        assertEquals(listOf(1f, 1f, 2f, 1f, 2f), row.map { it.ratio })
+        // On the telephoto: its own two buttons, by zoom or glide target.
+        assertEquals(3, LensRow.highlightedIndex(row, "4", 1f, null))
+        assertEquals(3, LensRow.highlightedIndex(row, "4", 1.7f, null))
+        assertEquals(4, LensRow.highlightedIndex(row, "4", 2f, null))
+        assertEquals(4, LensRow.highlightedIndex(row, "4", 1.2f, targetRatio = 2f))
+        assertEquals(8f, LensRow.liveLabel(row[4], 2.5f), 1e-4f)
+    }
+
+    @Test
+    fun defaultCameraCropsPastAnExtraLongestTelephotoAreLeftOut() {
+        // The default camera lists a 3x stop it can only crop to (and 6 after it); the lens takes both.
+        val row = LensRow.entries(listOf(RearLens("4", 3.1f, 8f)), listOf(1f, 2f, 3f, 6f), 1f, mainLongestLens = 3f)
+        assertEquals(listOf(null, null, "4", "4"), row.map { it.lensId })
+        assertEquals(listOf(1f, 2f, 3.1f, 6.2f), row.map { it.label })
+    }
+
+    @Test
+    fun anExtraUltraWideLeavesTheTopOfTheRowToTheDefaultCamera() {
+        val row = LensRow.entries(listOf(RearLens("2", 0.6f, 8f)), listOf(1f, 2f, 5f, 10f), 1f, mainLongestLens = 5f)
+        assertEquals(listOf(0.6f, 1f, 2f, 5f, 10f), row.map { it.label })
+        assertEquals(listOf("2", null, null, null, null), row.map { it.lensId })
     }
 
     @Test
     fun highlightFollowsTheOpenCamera() {
-        val row = LensRow.entries(listOf(RearLens("2", 0.6f, 8f)), listOf(1f, 2f), 1f)
+        val row = LensRow.entries(listOf(RearLens("2", 0.6f, 8f)), listOf(1f, 2f), 1f, mainLongestLens = 1f)
         // Default camera: largest preset at or below the zoom; the glide target wins.
         assertEquals(1, LensRow.highlightedIndex(row, null, 1f, null))
         assertEquals(1, LensRow.highlightedIndex(row, null, 1.6f, null))

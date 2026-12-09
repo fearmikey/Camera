@@ -8,8 +8,9 @@ import kotlin.math.hypot
 
 /**
  * Zoom buttons that match the hardware: ultrawide (the minimum ratio), 1x, 2x (main-sensor crop),
- * then one button per telephoto lens at its marketed magnification. There are no digital-only
- * stops past the longest lens; pinching still reaches the maximum zoom.
+ * then one button per telephoto lens at its marketed magnification. The rear row's last button,
+ * twice the longest lens, is added per mode by ZoomPolicy.rearPresets (it is not a lens stop,
+ * so it stays out of [compute] and [enhanceStops]); pinching still reaches the maximum zoom.
  */
 object ZoomPresets {
 

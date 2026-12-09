@@ -112,6 +112,10 @@ class CameraXProvider(
     @Volatile private var focusPinned = false
     /** Long-press lock: lens position (diopters) from the latest preview frame; null until one arrives. */
     @Volatile private var pinnedFocusDistance: Float? = null
+    // Camera thread only (logPortraitLens).
+    private var lensLogDistance = -1f
+    private var lensLogState = -2
+    private var lensLogAtMs = 0L
     /** Long-press lock: exposure is frozen once AE has settled on the spot. Camera thread reads it. */
     @Volatile private var aeLockPending = false
     /** Converged preview frames in a row while [aeLockPending]. Camera thread only. */
@@ -1268,6 +1272,7 @@ class CameraXProvider(
                 result: android.hardware.camera2.TotalCaptureResult
             ) {
                 trackPinnedFocus(result)
+                if (currentMode == CameraMode.PORTRAIT) logPortraitLens(result)
                 result[android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY]?.let { iso ->
                     val gain = result[android.hardware.camera2.CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST] ?: 100
                     previewIso = iso * gain.coerceAtLeast(100) / 100
@@ -1407,6 +1412,35 @@ class CameraXProvider(
             delay(AE_SETTLE_TIMEOUT_MS)
             lockExposure(request)
         }
+    }
+
+    /**
+     * Camera thread, Portrait's preview frames: logs where the lens is focused (diopters) and
+     * the autofocus state when either changes, at most every [LENS_LOG_MIN_MS]. A subject that
+     * goes soft in the viewfinder is then either the lens (this line moves) or the blur
+     * overlay (PortraitFaceAnalyzer's "Overlay:" lines).
+     */
+    private fun logPortraitLens(result: android.hardware.camera2.TotalCaptureResult) {
+        val distance = result[android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE] ?: return
+        val state = result[android.hardware.camera2.CaptureResult.CONTROL_AF_STATE] ?: -1
+        val moved = kotlin.math.abs(distance - lensLogDistance) > 0.03f * maxOf(lensLogDistance, 0.5f)
+        if (state == lensLogState && !moved) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lensLogAtMs < LENS_LOG_MIN_MS) return
+        lensLogAtMs = now
+        lensLogDistance = distance
+        lensLogState = state
+        val name = when (state) {
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_INACTIVE -> "inactive"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> "scanning"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "focused"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "unfocused"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN -> "scanning (tap)"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> "locked"
+            android.hardware.camera2.CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "locked, not focused"
+            else -> "state $state"
+        }
+        Log.i(TAG, "Portrait lens: %.2f dpt (%.0f cm), autofocus %s".format(distance, if (distance > 0f) 100f / distance else 0f, name))
     }
 
     /** Camera thread, every preview frame. */
@@ -1781,7 +1815,7 @@ class CameraXProvider(
         val prefs = currentPrefs
         val zoom = zoomRatio
         val extra = extraCrop()
-        val lensStops = if (prefs.zoomEnhance && !isFrontCamera) currentLensStops() else null
+        val lensStops = if (prefs.zoomEnhanceActive && !isFrontCamera) currentLensStops() else null
         val iso = previewIso
         val shutterAt = System.currentTimeMillis()
 
@@ -1901,7 +1935,7 @@ class CameraXProvider(
      */
     fun zoomBurstShot(manualControls: Boolean): ZoomShot? {
         val prefs = currentPrefs
-        if (currentMode != CameraMode.PHOTO || !prefs.zoomEnhance || isFrontCamera) return null
+        if (currentMode != CameraMode.PHOTO || !prefs.zoomEnhanceActive || isFrontCamera) return null
         val stops = currentLensStops()
         val digital = ZoomEnhance.digitalZoom(zoomRatio, stops)
         if (!ZoomBurst.applies(prefs, isFrontCamera, com.fearmikey.camera.domain.model.CapturePipeline.PHOTO, digital, manualControls)) return null
@@ -1974,6 +2008,8 @@ class CameraXProvider(
         const val AE_SETTLED_FRAMES = 4
         /** Long-press lock: exposure is frozen after this long even if AE never reports converged. */
         const val AE_SETTLE_TIMEOUT_MS = 1500L
+        /** [logPortraitLens]: at most one line per this long. */
+        const val LENS_LOG_MIN_MS = 100L
         /** [withSetShutter] shoots after two shutter times plus this, even if the switch is unconfirmed. */
         const val SET_SHUTTER_APPLY_MARGIN_MS = 500L
         // Panorama analysis stream (4:3). The stitched height is the long side.

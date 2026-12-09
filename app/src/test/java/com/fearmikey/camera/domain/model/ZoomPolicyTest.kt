@@ -42,21 +42,43 @@ class ZoomPolicyTest {
     }
 
     @Test
-    fun otherModesUseTheCameraRangeAndPresets() {
+    fun otherRearModesUseTheCameraRangeAndEndTheRowAtTwiceTheLongestLens() {
         val p = ZoomPolicy.forMode(CameraMode.VIDEO, false, 0.5f, 30f, pixelRearPresets, 1f)
-        assertEquals(pixelRearPresets, p.presets)
+        assertEquals(pixelRearPresets + 10f, p.presets)
         assertEquals(1f, p.defaultRatio)
         assertEquals(0.5f, p.min)
         assertEquals(30f, p.max)
     }
 
     @Test
-    fun rearPhotoZoomsPastTheCameraTo100xWithA100Preset() {
+    fun rearPhotoPinchesTo100xButTheRowEndsAtTwiceTheLongestLens() {
         val p = ZoomPolicy.forMode(CameraMode.PHOTO, false, 0.5f, 30f, pixelRearPresets, 1f)
-        assertEquals(pixelRearPresets + 100f, p.presets)
+        assertEquals(pixelRearPresets + 10f, p.presets)
         assertEquals(1f, p.defaultRatio)
         assertEquals(0.5f, p.min)
         assertEquals(100f, p.max)
+    }
+
+    @Test
+    fun theTopPresetFollowsThePhonesLongestLens() {
+        // No telephoto: the longest lens is the main one, and its 2x crop is already the last button.
+        assertEquals(1f, ZoomPolicy.longestLens(listOf(0.6f, 1f, 2f)))
+        assertEquals(listOf(0.6f, 1f, 2f), ZoomPolicy.rearPresets(listOf(0.6f, 1f, 2f), 27f))
+        // A 3x telephoto: 6. A 3x and a 10x: 20.
+        assertEquals(listOf(0.6f, 1f, 2f, 3f, 6f), ZoomPolicy.rearPresets(listOf(0.6f, 1f, 2f, 3f), 30f))
+        assertEquals(10f, ZoomPolicy.longestLens(listOf(0.6f, 1f, 2f, 3f, 10f)))
+        assertEquals(listOf(0.6f, 1f, 2f, 3f, 10f, 20f), ZoomPolicy.rearPresets(listOf(0.6f, 1f, 2f, 3f, 10f), 100f))
+        // A camera whose zoom stops short of it gets no button it can't reach.
+        assertEquals(listOf(1f, 2f, 5f), ZoomPolicy.rearPresets(listOf(1f, 2f, 5f), 8f))
+        assertEquals(listOf(1f), ZoomPolicy.rearPresets(listOf(1f), 1.5f))
+    }
+
+    @Test
+    fun photoReachesATopPresetPastTheCamerasOwnMaximum() {
+        // 5x telephoto on a camera that zooms to 8x: Photo extends to 27x, so 10 is in range there only.
+        val presets = listOf(1f, 2f, 5f)
+        assertEquals(presets + 10f, ZoomPolicy.forMode(CameraMode.PHOTO, false, 1f, 8f, presets, 1f).presets)
+        assertEquals(presets, ZoomPolicy.forMode(CameraMode.VIDEO, false, 1f, 8f, presets, 1f).presets)
     }
 
     @Test

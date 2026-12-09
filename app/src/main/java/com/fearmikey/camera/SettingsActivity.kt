@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.UserPreferencesRepository
+import com.fearmikey.camera.domain.model.FeatureSupport
 import com.fearmikey.camera.domain.model.GridMode
 import com.fearmikey.camera.domain.model.ImageSaveMode
 import com.fearmikey.camera.domain.model.ResolutionMode
@@ -102,6 +103,8 @@ data class SettingsActions(
     val onZoomEnhanceDetail: (ZoomEnhanceDetail) -> Unit = {},
     val onZoomEnhanceDenoise: (ZoomEnhanceDenoise) -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
+    /** Shows the first-launch setup again (permissions, power button, device check). */
+    val onRunSetup: () -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,6 +149,13 @@ class SettingsActivity : ComponentActivity() {
                     onZoomEnhanceDetail = { scope.launch { repository.updateZoomEnhanceDetail(it) } },
                     onZoomEnhanceDenoise = { scope.launch { repository.updateZoomEnhanceDenoise(it) } },
                     onOpenUrl = ::openUrl,
+                    // MainActivity, underneath, shows the setup as soon as the preference changes.
+                    onRunSetup = {
+                        scope.launch {
+                            repository.resetOnboarding()
+                            finish()
+                        }
+                    },
                 )
             }
 
@@ -206,6 +216,8 @@ fun SettingsList(
 
     // Zoom Enhance's Auto detail level on this phone (memory, cores, media performance class).
     val autoDetail = remember { ZoomEnhance.autoDetail(ZoomEnhancer.deviceSpecs(context)) }
+    // Off where the setup's device check found that the phone cannot run it (DeviceCheck).
+    val zoomEnhanceOffered = prefs.zoomEnhanceSupport != FeatureSupport.UNAVAILABLE
 
     val close = { dialog = null }
     when (dialog) {
@@ -266,9 +278,9 @@ fun SettingsList(
                 SettingsItem(Icons.Outlined.Photo, "File format", "${prefs.saveMode.label} · rear camera, Photo mode", onClick = { dialog = SettingsDialog.FILE_FORMAT })
                 SettingsItem(Icons.Outlined.NightsStay, "Low-light suggestions", "Offer Night mode when the scene is dark", prefs.lowLightSuggestion, onCheckedChange = { toggle(SettingToggle.LOW_LIGHT, it) })
                 SettingsItem(Icons.Outlined.Portrait, "Keep original portraits", "Also save Portrait photos without the background blur", prefs.portraitKeepOriginal, onCheckedChange = { toggle(SettingToggle.PORTRAIT_ORIGINAL, it) })
-                SettingsItem(Icons.Outlined.AutoAwesome, "Zoom Enhance", "Also save an AI-upscaled copy of photos zoomed in far past a lens, where the camera only stretches a small crop of the sensor (e.g. 4x and up on the main camera). Made on the phone in the background; takes several seconds. 12 MP photos, rear camera.", prefs.zoomEnhance, onCheckedChange = { toggle(SettingToggle.ZOOM_ENHANCE, it) })
-                SettingsItem(Icons.Outlined.Tune, "Zoom Enhance detail", zoomDetailDescription(prefs.zoomEnhanceDetail, autoDetail), enabled = prefs.zoomEnhance, onClick = { dialog = SettingsDialog.ZOOM_DETAIL })
-                SettingsItem(Icons.Outlined.Grain, "Zoom Enhance noise reduction", zoomDenoiseDescription(prefs.zoomEnhanceDenoise), enabled = prefs.zoomEnhance, onClick = { dialog = SettingsDialog.ZOOM_DENOISE })
+                SettingsItem(Icons.Outlined.AutoAwesome, "Zoom Enhance", if (zoomEnhanceOffered) "Also save an AI-upscaled copy of photos zoomed in far past a lens, where the camera only stretches a small crop of the sensor (e.g. 4x and up on the main camera). Made on the phone in the background; takes several seconds. 12 MP photos, rear camera." else "Not offered: this phone did not pass the setup's test of AI upscaling (Advanced > Run setup again tests it once more).", prefs.zoomEnhanceActive, enabled = zoomEnhanceOffered, onCheckedChange = { toggle(SettingToggle.ZOOM_ENHANCE, it) })
+                SettingsItem(Icons.Outlined.Tune, "Zoom Enhance detail", zoomDetailDescription(prefs.zoomEnhanceDetail, autoDetail), enabled = prefs.zoomEnhanceActive, onClick = { dialog = SettingsDialog.ZOOM_DETAIL })
+                SettingsItem(Icons.Outlined.Grain, "Zoom Enhance noise reduction", zoomDenoiseDescription(prefs.zoomEnhanceDenoise), enabled = prefs.zoomEnhanceActive, onClick = { dialog = SettingsDialog.ZOOM_DENOISE })
             }
         }
         item {
@@ -282,6 +294,7 @@ fun SettingsList(
         item {
             SettingsGroup("Advanced") {
                 SettingsItem(Icons.Outlined.FlashlightOn, "Timer light", "Flash the rear light during the timer countdown", prefs.timerLight, onCheckedChange = { toggle(SettingToggle.TIMER_LIGHT, it) })
+                SettingsItem(Icons.Outlined.RestartAlt, "Run setup again", "Permissions, the power button shortcut and the test of what this phone can do", onClick = actions.onRunSetup)
             }
         }
 

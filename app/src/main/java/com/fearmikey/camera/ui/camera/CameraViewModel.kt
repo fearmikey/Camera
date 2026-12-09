@@ -13,6 +13,7 @@ import androidx.core.net.toUri
 import android.content.ContentResolver
 import android.net.Uri
 import com.fearmikey.camera.data.engine.CaptureEngine
+import com.fearmikey.camera.data.engine.DeviceChecker
 import com.fearmikey.camera.data.engine.MeteringPointProvider
 import com.fearmikey.camera.data.engine.RecordingPreviewTarget
 import com.fearmikey.camera.data.engine.analysis.CodeDecoder
@@ -50,6 +51,8 @@ class CameraViewModel(
     private val userPreferencesRepository: UserPreferencesRepository,
     /** Lock-screen camera: the thumbnail only shows what was captured in this session. */
     secureSession: Boolean = false,
+    /** The first-launch setup's device check; null = none (the setup then has nothing to test). */
+    private val deviceChecker: DeviceChecker? = null,
 ) : ViewModel(), SensorEventListener {
 
     private val _uiState = MutableStateFlow(CameraUiState())
@@ -449,7 +452,7 @@ class CameraViewModel(
         viewModelScope.launch {
             userPreferencesRepository.userPreferencesFlow.collect { prefs ->
                 val prevShowLeveler = _uiState.value.userPreferences.showLeveler
-                _uiState.update { it.copy(userPreferences = prefs) }
+                _uiState.update { it.copy(userPreferences = prefs, preferencesLoaded = true) }
                 captureEngine.applySettings(prefs)
                 captureEngine.setFlashMode(prefs.effectiveFlashMode)
                 enforceModeCapabilities()
@@ -464,6 +467,27 @@ class CameraViewModel(
                 }
             }
         }
+    }
+
+    /** The first-launch setup's device check (ui/onboarding): its progress, then its result. */
+    private val _deviceCheck = MutableStateFlow(DeviceCheckUiState())
+    val deviceCheck: StateFlow<DeviceCheckUiState> = _deviceCheck.asStateFlow()
+
+    /** Runs the device check (one at a time) and stores its verdict on Zoom Enhance. */
+    fun runDeviceCheck() {
+        val checker = deviceChecker ?: return
+        if (_deviceCheck.value.running) return
+        _deviceCheck.value = DeviceCheckUiState(running = true)
+        viewModelScope.launch {
+            val report = checker.run { step -> _deviceCheck.update { it.copy(step = step) } }
+            userPreferencesRepository.updateZoomEnhanceSupport(report.zoomEnhance.support)
+            _deviceCheck.value = DeviceCheckUiState(report = report)
+        }
+    }
+
+    /** The setup is finished or skipped: the camera shows from now on. */
+    fun completeOnboarding() {
+        viewModelScope.launch { userPreferencesRepository.completeOnboarding() }
     }
 
     fun updateAspectRatio(aspectRatio: AspectRatio) {
@@ -532,6 +556,17 @@ class CameraViewModel(
     }
 
     private var currentMeteringPointProvider: MeteringPointProvider = { _, _, _ -> null }
+
+    /**
+     * The camera screen left the activity (Settings > Run setup again shows the setup in its
+     * place): close the camera. The next viewfinder binds it again.
+     */
+    fun releaseCamera() {
+        if (currentSurfaceProvider == null) return
+        currentLifecycleOwner = null
+        currentSurfaceProvider = null
+        captureEngine.unbind()
+    }
 
     /**
      * The viewfinder stayed black although CameraX should be streaming (ViewfinderWatchdog):
@@ -609,7 +644,9 @@ class CameraViewModel(
                 lensPresets = main.zoomPresets,
                 labelScale = main.zoomLabelScale,
             )
-            com.fearmikey.camera.domain.model.LensRow.entries(state.rearLenses, policy.presets, main.zoomLabelScale)
+            com.fearmikey.camera.domain.model.LensRow.entries(
+                state.rearLenses, policy.presets, main.zoomLabelScale, ZoomPolicy.longestLens(main.zoomPresets),
+            )
         }
         if (row != state.lensRow) _uiState.update { it.copy(lensRow = row) }
     }

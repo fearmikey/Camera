@@ -111,6 +111,9 @@ import com.fearmikey.camera.ui.camera.FocusStatus
 import com.fearmikey.camera.ui.camera.detectViewfinderTaps
 import com.fearmikey.camera.ui.camera.formatZoom
 import com.fearmikey.camera.data.engine.CameraXProvider
+import com.fearmikey.camera.data.engine.DeviceChecker
+import com.fearmikey.camera.domain.model.CameraShortcut
+import com.fearmikey.camera.ui.onboarding.OnboardingScreen
 import com.fearmikey.camera.data.engine.Camera2Provider
 import com.fearmikey.camera.data.engine.HybridCaptureEngine
 import com.fearmikey.camera.data.engine.processing.ImageProcessor
@@ -188,7 +191,15 @@ open class MainActivity : ComponentActivity() {
             navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        
+
+        // The setup asked Android for its "Open with" dialog and the user picked this app there
+        // (ShortcutSetup.pickDefault): that launch only sets the default, it is not a camera to
+        // show. The setup's own activity gets it as a new intent (single top); any other is new.
+        if (savedInstanceState == null && intent.getBooleanExtra(CameraShortcut.EXTRA_PICK_DEFAULT, false)) {
+            finish()
+            return
+        }
+
         // Only the *_SECURE actions come from the lock screen (they go to SecureCameraActivity,
         // which the manifest lets in over the keyguard). Plain STILL_IMAGE_CAMERA is what the
         // power-button gesture sends while unlocked and must open the normal, unrestricted camera.
@@ -215,6 +226,7 @@ open class MainActivity : ComponentActivity() {
         val userPreferencesRepository = UserPreferencesRepository(this)
         viewModel = CameraViewModel(
             hybridCaptureEngine, mediaRepository, userPreferencesRepository, secureSession = isSecureCamera,
+            deviceChecker = DeviceChecker(this, processor),
         )
 
         val sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
@@ -227,14 +239,44 @@ open class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = Color.Black,
                 ) {
-                    CameraScreen(viewModel, isSecureCamera = isSecureCamera)
+                    // The first launch on a phone shows the setup instead of the camera (never over
+                    // the lock screen). Nothing shows until the stored preferences say which.
+                    val screen by remember {
+                        viewModel.uiState.map { launchScreen(it) }.distinctUntilChanged()
+                    }.collectAsState(initial = launchScreen(viewModel.uiState.value))
+                    // The setup already asked for the microphone: the camera doesn't ask again.
+                    var setupShown by remember { mutableStateOf(false) }
+                    when (screen) {
+                        LaunchScreen.LOADING -> Unit
+                        LaunchScreen.SETUP -> {
+                            LaunchedEffect(Unit) {
+                                setupShown = true
+                                viewModel.releaseCamera() // back here from Settings > Run setup again
+                            }
+                            SetupScreen(viewModel)
+                        }
+                        LaunchScreen.CAMERA -> CameraScreen(
+                            viewModel, isSecureCamera = isSecureCamera, askForMicrophone = !setupShown,
+                        )
+                    }
                 }
             }
         }
     }
 
+    /** The setup (or nothing yet) instead of the camera: see setContent. */
+    private enum class LaunchScreen { LOADING, SETUP, CAMERA }
+
+    private fun launchScreen(state: CameraUiState): LaunchScreen = when {
+        isSecureCamera -> LaunchScreen.CAMERA
+        !state.preferencesLoaded -> LaunchScreen.LOADING
+        state.userPreferences.onboardingDone -> LaunchScreen.CAMERA
+        else -> LaunchScreen.SETUP
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (::viewModel.isInitialized &&
+        // The volume keys are the shutter (or zoom) only while the camera is showing.
+        if (::viewModel.isInitialized && launchScreen(viewModel.uiState.value) == LaunchScreen.CAMERA &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP)
         ) {
             // Ignore auto-repeat so holding the key doesn't fire a burst of shots.
@@ -370,11 +412,33 @@ fun MediaThumbnail(uri: android.net.Uri, modifier: Modifier = Modifier) {
     }
 }
 
+/** The first-launch setup (ui/onboarding/OnboardingScreen.kt) on the view model's state. */
+@Composable
+private fun SetupScreen(viewModel: CameraViewModel) {
+    val prefs by remember {
+        viewModel.uiState.map { it.userPreferences }.distinctUntilChanged()
+    }.collectAsState(initial = viewModel.uiState.value.userPreferences)
+    val deviceCheck by viewModel.deviceCheck.collectAsState()
+    OnboardingScreen(
+        locationTagging = prefs.locationTagging,
+        zoomEnhance = prefs.zoomEnhance,
+        deviceCheck = deviceCheck,
+        onEnableLocation = {
+            if (!viewModel.uiState.value.userPreferences.locationTagging) viewModel.toggleLocationTagging()
+        },
+        onRunDeviceCheck = { viewModel.runDeviceCheck() },
+        onZoomEnhanceChange = { viewModel.updateZoomEnhance(it) },
+        onFinish = { viewModel.completeOnboarding() },
+    )
+}
+
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel,
     /** Launched over the lock screen: no gallery access. */
     isSecureCamera: Boolean = false,
+    /** Also ask for the microphone at the start (not right after the setup, which did). */
+    askForMicrophone: Boolean = true,
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
@@ -450,7 +514,10 @@ fun CameraScreen(
     }
 
     LaunchedEffect(key1 = true) {
-        val needed = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).filter {
+        val needed = listOfNotNull(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO.takeIf { askForMicrophone },
+        ).filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
         if (needed.isNotEmpty()) {

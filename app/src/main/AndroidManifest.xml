@@ -17,6 +17,20 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.location" android:required="false" />
 
+    <!--
+        The setup shows which camera the power button's double press opens (unlocked / from the
+        lock screen): without these the other cameras are invisible and this app would always
+        look like the default (ShortcutSetup).
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA_SECURE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".CameraApp"
         android:allowBackup="true"

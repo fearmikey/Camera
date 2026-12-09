@@ -69,7 +69,7 @@ object ZoomBurst {
         digitalZoom: Float,
         manualControls: Boolean = false,
     ): Boolean =
-        prefs.zoomEnhance && !isFrontCamera && pipeline == CapturePipeline.PHOTO && !manualControls &&
+        prefs.zoomEnhanceActive && !isFrontCamera && pipeline == CapturePipeline.PHOTO && !manualControls &&
             prefs.resolution == ResolutionMode.MP_12 && prefs.effectiveFlashMode == FlashMode.OFF &&
             digitalZoom >= ZoomEnhance.MIN_DIGITAL_ZOOM - STOP_TOLERANCE
 

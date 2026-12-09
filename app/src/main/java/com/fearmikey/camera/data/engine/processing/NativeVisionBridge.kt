@@ -101,16 +101,24 @@ object NativeVisionBridge {
     // subject, as {width, height, values...} ({0, 0} = no usable range), and when [faceBoxes]
     // (head boxes found in this frame, normalized {l, t, r, b, ...}; null = none) is empty or the
     // person network does not mark its main face (a dog's), also what the photo would keep
-    // sharp, appended in the same form (see PreviewDepth.parse). Runs both networks (about a
+    // sharp, appended in the same form and followed by its focus (see PreviewDepth.parse).
+    // [previousFocus] is that focus from the previous run while the scene is the same, else
+    // negative: what is still at that distance stays the subject, so the blur does not jump
+    // between two things about as good from one run to the next. Runs both networks (about a
     // second on a Pixel 10 Pro XL). Null without the models or when there is neither.
-    external fun nativePortraitPreviewDepth(frame: Bitmap, faceBoxes: FloatArray?): FloatArray?
+    external fun nativePortraitPreviewDepth(frame: Bitmap, faceBoxes: FloatArray?, previousFocus: Float): FloatArray?
 
     // How far the picture moved since the previous call, as a fraction of the frame's long side
     // (the fastest-moving part of the frame, so a person moving in a still room counts).
     // [rgba] is an analysis frame's RGBA_8888 plane (direct buffer); [state] is a FloatArray of
     // FRAME_MOTION_STATE_SIZE that the caller keeps between calls (zeroed = start over).
+    // [shift] (2 floats, may be null) receives how far the picture as a whole moved, signed, in
+    // long sides (x, y in the frame's orientation; NaN = unknown, e.g. a jump too large to
+    // measure): a hand's shake adds up to nothing, a pan adds up (PictureDrift).
     // Returns -1 when there is nothing to compare with (first frame, new size, bad buffer).
-    external fun nativeFrameMotion(rgba: ByteBuffer, width: Int, height: Int, rowStride: Int, state: FloatArray): Float
+    external fun nativeFrameMotion(
+        rgba: ByteBuffer, width: Int, height: Int, rowStride: Int, state: FloatArray, shift: FloatArray?,
+    ): Float
 
     const val FRAME_MOTION_STATE_SIZE = 2 + 64 * 64
 

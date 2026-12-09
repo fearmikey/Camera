@@ -22,8 +22,9 @@ import java.util.Locale
  * in `ZoomEnhanceNet.cpp`). When and how much is decided by
  * [com.fearmikey.camera.domain.model.ZoomEnhance.plan].
  *
- * Where the network runs (CPU, GPU, NNAPI, XNNPACK) is measured on the phone by the first
- * enhanced photo and remembered per Android build and app version ([ZoomEnhanceBackends]).
+ * Where the network runs (CPU, GPU, NNAPI, XNNPACK) is measured on the phone by the
+ * first-launch setup ([check]) or else the first enhanced photo, and remembered per Android
+ * build and app version ([ZoomEnhanceBackends]).
  *
  * @param loadModel Returns the content of [MODEL_ASSET] in a direct buffer. Called once, by
  *   the first enhanced photo.
@@ -37,6 +38,8 @@ class ZoomEnhancer(
     private var modelTried = false
     private var modelLoaded = false
     private var backendState: BackendState? = null
+    /** This run's probes (none for a choice remembered from an earlier run). */
+    private val probes = mutableMapOf<ZoomEnhanceBackend, BackendProbe>()
 
     /**
      * The enhanced copy of [source] (ARGB_8888, [outWidth] x [outHeight]: by default the same
@@ -71,6 +74,41 @@ class ZoomEnhancer(
 
     class Result(val bitmap: Bitmap, val elapsedMs: Long)
 
+    /** [check]'s answer: where photos will be enhanced and that backend's time for the probe tile. */
+    class Check(val backend: ZoomEnhanceBackend, val probeMs: Double)
+
+    /**
+     * The first-launch setup's test: loads the model and settles the backend now (as the first
+     * enhanced photo otherwise would), then reports the chosen backend's time for the probe
+     * tile (DeviceCheck turns it into a verdict). Null when the model cannot be loaded or even
+     * the CPU cannot run it. Slow (seconds): call it off the main thread.
+     */
+    @Synchronized
+    fun check(): Check? {
+        if (!prepare()) return null
+        val chosen = backendState?.chosen ?: ZoomEnhanceBackend.CPU
+        var result = probes[chosen]
+        if (result == null && chosen != ZoomEnhanceBackend.CPU) {
+            // Remembered from an earlier run: time it again, marked like any hardware run.
+            saveBackendState(backendState?.copy(pending = chosen))
+            result = probe(chosen)
+            saveBackendState(backendState?.copy(pending = null))
+        }
+        if (result == null || !result.ok || result.ms <= 0) {
+            // The CPU's time (measured once per run, then reused): what a failing backend falls back to.
+            val cpu = probe(ZoomEnhanceBackend.CPU)
+            return if (cpu.ok && cpu.ms > 0) Check(ZoomEnhanceBackend.CPU, cpu.ms) else null
+        }
+        return Check(chosen, result.ms)
+    }
+
+    private fun probe(backend: ZoomEnhanceBackend): BackendProbe {
+        val r = NativeVisionBridge.nativeZoomEnhanceProbe(backend.id)
+        val probe = BackendProbe(backend, r[0] > 0f, r[1].toDouble(), r[2].toDouble(), r[3], r[4])
+        probes[backend] = probe
+        return probe
+    }
+
     private fun prepare(): Boolean {
         if (modelTried) return modelLoaded
         modelTried = true
@@ -90,15 +128,14 @@ class ZoomEnhancer(
         var state = ZoomEnhanceBackends.resume(ZoomEnhanceBackends.decode(store.load()), store.key)
         val candidates = ZoomEnhanceBackends.toProbe(state)
         if (candidates.isNotEmpty()) {
-            val probes = mutableListOf<BackendProbe>()
+            val results = mutableListOf<BackendProbe>()
             for (backend in candidates) {
                 saveBackendState(state.copy(pending = backend))
-                val r = NativeVisionBridge.nativeZoomEnhanceProbe(backend.id)
-                val probe = BackendProbe(backend, r[0] > 0f, r[1].toDouble(), r[2].toDouble(), r[3], r[4])
-                probes += probe
+                val probe = probe(backend)
+                results += probe
                 Log.i(TAG, "Probe ${backend.label}: $probe, accepted ${ZoomEnhanceBackends.accepts(probe)}")
             }
-            state = state.copy(chosen = ZoomEnhanceBackends.choose(probes), pending = null)
+            state = state.copy(chosen = ZoomEnhanceBackends.choose(results), pending = null)
         }
         saveBackendState(state)
         val chosen = state.chosen ?: ZoomEnhanceBackend.CPU

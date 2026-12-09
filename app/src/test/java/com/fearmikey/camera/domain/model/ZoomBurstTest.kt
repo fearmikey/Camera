@@ -17,6 +17,7 @@ class ZoomBurstTest {
         // Not far enough past the lens, switch off, front camera, other pipelines, full resolution.
         assertFalse(ZoomBurst.applies(on, isFrontCamera = false, CapturePipeline.PHOTO, digitalZoom = 1.9f))
         assertFalse(ZoomBurst.applies(UserPreferences(zoomEnhance = false), false, CapturePipeline.PHOTO, 6f))
+        assertFalse(ZoomBurst.applies(on.copy(zoomEnhanceSupport = FeatureSupport.UNAVAILABLE), false, CapturePipeline.PHOTO, 6f))
         assertFalse(ZoomBurst.applies(on, isFrontCamera = true, CapturePipeline.PHOTO, digitalZoom = 6f))
         assertFalse(ZoomBurst.applies(on, isFrontCamera = false, CapturePipeline.HDR, digitalZoom = 6f))
         assertFalse(ZoomBurst.applies(on, isFrontCamera = false, CapturePipeline.NIGHT, digitalZoom = 6f))

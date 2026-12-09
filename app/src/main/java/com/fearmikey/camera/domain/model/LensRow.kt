@@ -103,25 +103,38 @@ object LensRow {
 
     /**
      * The row: one button per extra lens plus the default camera's [mainPresets] (zoom ratios,
-     * shown times [mainLabelScale]), sorted by field of view. A main preset with the same view as
-     * an extra lens gives way to it (the lens is sharper than a crop).
+     * shown times [mainLabelScale]: ZoomPolicy.rearPresets, so they end at twice the default
+     * camera's longest lens, [mainLongestLens]), sorted by field of view. A main preset with the
+     * same view as an extra lens gives way to it (the lens is sharper than a crop). When an extra
+     * telephoto is the phone's longest lens, the row ends at twice that lens instead (a second
+     * button for it, at 2x of that camera), and the default camera's presets past it (deeper
+     * crops of a shorter lens) are left out.
      */
-    fun entries(extras: List<RearLens>, mainPresets: List<Float>, mainLabelScale: Float): List<Entry> {
+    fun entries(
+        extras: List<RearLens>,
+        mainPresets: List<Float>,
+        mainLabelScale: Float,
+        mainLongestLens: Float,
+    ): List<Entry> {
         val lensEntries = extras.map { Entry(it.id, 1f, it.zoom) }
+        val longest = extras.maxByOrNull { it.zoom }?.takeIf {
+            it.zoom >= ZoomPolicy.MIN_TELEPHOTO && it.zoom > mainLongestLens * mainLabelScale * (1f - SAME_VIEW)
+        }
+        val top = longest?.let { Entry(it.id, ZoomPolicy.TOP_PRESET_PER_LENS, it.zoom * ZoomPolicy.TOP_PRESET_PER_LENS) }
         val presetEntries = mainPresets.map { Entry(null, it, it * mainLabelScale) }
             .filter { p -> lensEntries.none { sameView(it.label, p.label) } }
-        return (lensEntries + presetEntries).sortedBy { it.label }
+            .filter { p -> longest == null || p.label <= longest.zoom }
+        return (lensEntries + presetEntries + listOfNotNull(top)).sortedBy { it.label }
     }
 
     /**
-     * Index of the highlighted button, or -1: on an extra lens its own button; on the default
-     * camera the preset being glided to ([targetRatio]) or else the largest preset at or below
-     * [currentRatio] (the lowest one below all of them).
+     * Index of the highlighted button, or -1: among the open camera's buttons (an extra lens has
+     * one, or two when the row ends at twice that lens) the one being glided to ([targetRatio])
+     * or else the largest at or below [currentRatio] (the lowest one below all of them).
      */
     fun highlightedIndex(entries: List<Entry>, activeLensId: String?, currentRatio: Float, targetRatio: Float?): Int {
         val own = entries.withIndex().filter { it.value.lensId == activeLensId }
         if (own.isEmpty()) return -1
-        if (activeLensId != null) return own.first().index
         if (targetRatio != null && targetRatio > 0f) {
             return own.minBy { abs(ln(it.value.ratio / targetRatio)) }.index
         }

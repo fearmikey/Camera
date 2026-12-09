@@ -43,7 +43,15 @@ data class UserPreferences(
     val zoomEnhanceDenoise: ZoomEnhanceDenoise = ZoomEnhanceDenoise.AUTO,
     /** Astro mode's ISO, shutter, white balance, focus, frame count, gap and RAW setting. */
     val astro: AstroConfig = AstroConfig(),
+    /** The first-launch setup was finished (or skipped) on this phone (see ui/onboarding). */
+    val onboardingDone: Boolean = false,
+    /** The setup's verdict on Zoom Enhance for this phone ([DeviceCheck.zoomEnhance]). */
+    val zoomEnhanceSupport: FeatureSupport = FeatureSupport.UNKNOWN,
 ) {
+    /** Zoom Enhance is on and this phone can run it: what the capture paths go by. */
+    val zoomEnhanceActive: Boolean
+        get() = zoomEnhance && zoomEnhanceSupport != FeatureSupport.UNAVAILABLE
+
     /** Flash behavior for CameraX captures (Auto Night never fires the flash). */
     val effectiveFlashMode: FlashMode
         get() = when (lightMode) {
