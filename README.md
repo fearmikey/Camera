@@ -2,6 +2,22 @@
 
 A free and open-source Android camera app with computational photography that runs entirely on-device. No Google Play Services, no proprietary libraries, no analytics and no network access.
 
+## Download
+
+Aspicio Camera needs Android 12 (API 31) or higher.
+
+- **GitHub**: download an APK from the [latest release](https://github.com/fearmikey/Aspicio-Camera/releases/latest). Each release has one APK per processor type (ABI). Pick the one that matches your phone:
+
+  | File | For |
+  |---|---|
+  | `Camera-<version>-arm64-v8a.apk` | Almost every phone from the last several years. Pick this one if you're not sure. |
+  | `Camera-<version>-armeabi-v7a.apk` | Older 32-bit phones. |
+  | `Camera-<version>-x86_64.apk` | 64-bit Intel/AMD devices, such as emulators and some Chromebooks. |
+  | `Camera-<version>-x86.apk` | 32-bit Intel/AMD devices and emulators. |
+
+  The APKs are split by ABI because the native libraries (OpenCV, ONNX Runtime) would make a universal APK several times larger. If you're unsure which one your phone needs, an app such as [CPU Info](https://f-droid.org/packages/com.kgurgul.cpuinfo/) or `adb shell getprop ro.product.cpu.abi` shows it.
+- **F-Droid**: the app has been submitted to F-Droid ([inclusion request](https://gitlab.com/fdroid/fdroiddata/-/merge_requests/58968)) but isn't available there yet. Once it is, F-Droid installs the right APK for your phone automatically and keeps it updated. F-Droid will publish the same signed APKs as the GitHub releases, so you can switch between the two without reinstalling.
+
 ## Features
 
 - **Photo**: GPU pixel binning for clean ~12 MP shots, or full sensor resolution.

@@ -4,7 +4,7 @@ Bug reports, feature requests and pull requests are welcome.
 
 ## What the project will and won't take
 
-Aspicio Camera ships on F-Droid and runs entirely on the device. That sets a few limits:
+Aspicio Camera is built for F-Droid (its inclusion is pending; see Download in the README) and runs entirely on the device. That sets a few limits:
 
 - No network access, no Google Play Services, no analytics, no proprietary libraries.
 - No new dependency, ML model, runtime or other binary file without agreeing it in an issue first. The two Portrait models and the Zoom Enhance model are the only binary data files in the repository.
@@ -44,7 +44,7 @@ The app needs Android 12 (API 31) or higher. See the README for more.
 
 ## Releases
 
-The maintainer cuts releases: a tag, signed per-ABI APKs on the GitHub release, and F-Droid builds the same tag from source. Merged pull requests ship with the next release.
+The maintainer cuts releases: a tag and signed per-ABI APKs on the GitHub release (the README's Download section explains which one to pick). Once the app is on F-Droid, F-Droid builds the same tag from source. Merged pull requests ship with the next release.
 
 ## License
 
