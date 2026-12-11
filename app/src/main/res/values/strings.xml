@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">Aspicio Camera</string>
-    <!-- Short label under the launcher icon (MainActivity); app_name is used everywhere else. -->
+    <!-- Short label under the launcher icon (the IconXxx aliases of MainActivity); app_name is used everywhere else. -->
     <string name="launcher_label">Camera</string>
 </resources>
