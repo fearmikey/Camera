@@ -10,7 +10,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,7 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -36,7 +34,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -47,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import com.fearmikey.camera.data.engine.processing.ZoomEnhancer
 import com.fearmikey.camera.data.repository.UserPreferencesRepository
+import com.fearmikey.camera.domain.model.AppIcon
 import com.fearmikey.camera.domain.model.FeatureSupport
 import com.fearmikey.camera.domain.model.GridMode
 import com.fearmikey.camera.domain.model.ImageSaveMode
@@ -58,6 +56,8 @@ import com.fearmikey.camera.domain.model.VolumeKeyAction
 import com.fearmikey.camera.domain.model.ZoomEnhance
 import com.fearmikey.camera.domain.model.ZoomEnhanceDenoise
 import com.fearmikey.camera.domain.model.ZoomEnhanceDetail
+import com.fearmikey.camera.ui.settings.AppIconDialog
+import com.fearmikey.camera.ui.settings.AppIconImage
 import kotlinx.coroutines.launch
 
 import com.fearmikey.camera.ui.theme.CameraAppTheme
@@ -81,7 +81,7 @@ enum class SettingToggle {
 /** Dialogs in [SettingsList]: choice dialogs plus the About section's license dialogs. */
 private enum class SettingsDialog {
     GRID, VOLUME, PHOTO_RESOLUTION, FILE_FORMAT, VIDEO_RESOLUTION, FRAME_RATE, ZOOM_DETAIL, ZOOM_DENOISE,
-    LICENSE, OPEN_SOURCE_LICENSES,
+    APP_ICON, LICENSE, OPEN_SOURCE_LICENSES,
 }
 
 /** Runtime dependencies shown in the "Open-source licenses" dialog (keep in sync with README.md). */
@@ -102,6 +102,8 @@ data class SettingsActions(
     val onVideoFrameRate: (VideoFrameRate) -> Unit = {},
     val onZoomEnhanceDetail: (ZoomEnhanceDetail) -> Unit = {},
     val onZoomEnhanceDenoise: (ZoomEnhanceDenoise) -> Unit = {},
+    /** Picks the launcher icon; applied when the app is left (LauncherIconSwitcher). */
+    val onAppIcon: (AppIcon) -> Unit = {},
     val onOpenUrl: (String) -> Unit = {},
     /** Shows the first-launch setup again (permissions, power button, device check). */
     val onRunSetup: () -> Unit = {},
@@ -114,10 +116,13 @@ class SettingsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val repository = UserPreferencesRepository(this)
+        val iconSwitcher = (application as CameraApp).iconSwitcher
 
         setContent {
             val prefs by repository.userPreferencesFlow.collectAsState(initial = UserPreferences())
             val scope = rememberCoroutineScope()
+            // The enabled launcher alias, or the pick waiting for the app to be left (see AppIcon).
+            var appIcon by remember { mutableStateOf(iconSwitcher.chosen()) }
             val actions = remember {
                 SettingsActions(
                     onToggle = { key, value ->
@@ -148,6 +153,10 @@ class SettingsActivity : ComponentActivity() {
                     onVideoFrameRate = { scope.launch { repository.updateVideoFrameRate(it) } },
                     onZoomEnhanceDetail = { scope.launch { repository.updateZoomEnhanceDetail(it) } },
                     onZoomEnhanceDenoise = { scope.launch { repository.updateZoomEnhanceDenoise(it) } },
+                    onAppIcon = { icon ->
+                        iconSwitcher.request(icon)
+                        appIcon = icon
+                    },
                     onOpenUrl = ::openUrl,
                     // MainActivity, underneath, shows the setup as soon as the preference changes.
                     onRunSetup = {
@@ -181,7 +190,7 @@ class SettingsActivity : ComponentActivity() {
                         )
                     },
                 ) { padding ->
-                    SettingsList(prefs = prefs, actions = actions, contentPadding = padding)
+                    SettingsList(prefs = prefs, actions = actions, appIcon = appIcon, contentPadding = padding)
                 }
             }
         }
@@ -203,6 +212,7 @@ fun SettingsList(
     prefs: UserPreferences,
     actions: SettingsActions,
     modifier: Modifier = Modifier,
+    appIcon: AppIcon = AppIcon.DEFAULT,
     contentPadding: PaddingValues = PaddingValues(),
 ) {
     val context = LocalContext.current
@@ -229,6 +239,7 @@ fun SettingsList(
         SettingsDialog.FRAME_RATE -> ChoiceDialog("Frame rate", VideoFrameRate.entries, prefs.videoFrameRate, { it.label }, { actions.onVideoFrameRate(it); close() }, close)
         SettingsDialog.ZOOM_DETAIL -> ChoiceDialog("Zoom Enhance detail", ZoomEnhanceDetail.entries, prefs.zoomEnhanceDetail, { zoomDetailDescription(it, autoDetail) }, { actions.onZoomEnhanceDetail(it); close() }, close)
         SettingsDialog.ZOOM_DENOISE -> ChoiceDialog("Zoom Enhance noise reduction", ZoomEnhanceDenoise.entries, prefs.zoomEnhanceDenoise, ::zoomDenoiseDescription, { actions.onZoomEnhanceDenoise(it); close() }, close)
+        SettingsDialog.APP_ICON -> AppIconDialog(current = appIcon, onSelect = actions.onAppIcon, onDismiss = close)
         SettingsDialog.LICENSE -> LicenseDialog(onViewFull = { actions.onOpenUrl(AppLinks.LICENSE); close() }, onDismiss = close)
         SettingsDialog.OPEN_SOURCE_LICENSES -> OpenSourceLicensesDialog(onViewApache = { actions.onOpenUrl(AppLinks.APACHE_LICENSE); close() }, onDismiss = close)
         null -> Unit
@@ -292,6 +303,11 @@ fun SettingsList(
             }
         }
         item {
+            SettingsGroup("Appearance") {
+                SettingsItem(Icons.Outlined.Palette, "App icon", appIcon.label, onClick = { dialog = SettingsDialog.APP_ICON })
+            }
+        }
+        item {
             SettingsGroup("Advanced") {
                 SettingsItem(Icons.Outlined.FlashlightOn, "Timer light", "Flash the rear light during the timer countdown", prefs.timerLight, onCheckedChange = { toggle(SettingToggle.TIMER_LIGHT, it) })
                 SettingsItem(Icons.Outlined.RestartAlt, "Run setup again", "Permissions, the power button shortcut and the test of what this phone can do", onClick = actions.onRunSetup)
@@ -299,7 +315,7 @@ fun SettingsList(
         }
 
         item { SupportCard(onClick = { actions.onOpenUrl(AppLinks.DONATE) }) }
-        item { AppInfoCard(versionName) }
+        item { AppInfoCard(versionName, appIcon) }
         item {
             SettingsGroup("About") {
                 SettingsItem(Icons.Outlined.Code, "Source code", "github.com/fearmikey/Aspicio-Camera", external = true, onClick = { actions.onOpenUrl(AppLinks.SOURCE_CODE) })
@@ -429,7 +445,7 @@ fun SettingsItem(
 
 /** App identity at the top of the About section: icon, name, version and the FOSS promise. */
 @Composable
-private fun AppInfoCard(versionName: String) {
+private fun AppInfoCard(versionName: String, appIcon: AppIcon) {
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceBright,
@@ -439,11 +455,8 @@ private fun AppInfoCard(versionName: String) {
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(24.dp),
         ) {
-            // Adaptive icon layers; the circle crops the 108dp canvas like a launcher mask.
-            Box(modifier = Modifier.size(72.dp).clip(CircleShape), contentAlignment = Alignment.Center) {
-                Image(painterResource(R.drawable.ic_launcher_background), contentDescription = null, modifier = Modifier.requiredSize(108.dp))
-                Image(painterResource(R.drawable.ic_launcher_foreground), contentDescription = null, modifier = Modifier.requiredSize(108.dp))
-            }
+            // The icon the launcher shows now (Appearance > App icon).
+            AppIconImage(appIcon, size = 72.dp)
             Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = stringResource(R.string.app_name),
